@@ -1,0 +1,79 @@
+name: Fork Manager Windows x64 build only
+on:
+  push:
+    branches:
+      - dot/manager-win-x64-6184531
+    paths:
+      - .github/workflows/fork-manager-win-x64.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'emulation376-bit/ShinkiEMU'
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      CARGO_INCREMENTAL: '0'
+      SHINKI_SOURCE_COMMIT: '6184531a5a0bb1ec10db52d8894180068666c950'
+      SHINKI_BUILD_TARGET: 'x86_64-pc-windows-msvc'
+    steps:
+      - name: Check out the pinned official source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: Project-Shinkirou/ShinkiEMU
+          ref: '6184531a5a0bb1ec10db52d8894180068666c950'
+          lfs: true
+          persist-credentials: false
+      - name: NASM
+        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1
+        with:
+          version: '3.02'
+      - name: Verify source, smoke-link ATL, and compile Manager
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $actual = (git rev-parse HEAD).Trim()
+          if ($actual -cne $env:SHINKI_SOURCE_COMMIT) { throw "Wrong source commit: $actual" }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.ATL -property installationPath | Select-Object -First 1)
+          if (-not $vs) { throw 'MSVC x64 + ATL components were not found' }
+          & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          if (-not $env:VCToolsInstallDir) { throw 'x64 Visual Studio developer shell is not active' }
+          $atl = Join-Path $env:VCToolsInstallDir 'atlmfc\lib\x64\atls.lib'
+          if (!(Test-Path -LiteralPath $atl -PathType Leaf)) { throw "Missing selected MSVC x64 ATL library: $atl" }
+          Write-Host "Selected MSVC x64 ATL library: $atl"
+          $probe = Join-Path $env:RUNNER_TEMP 'shinki-atl-link-check'
+          New-Item -ItemType Directory -Path $probe | Out-Null
+          Push-Location $probe
+          try {
+            'int main(void) { return 0; }' | Set-Content -LiteralPath atl_probe.c -Encoding ascii
+            & cl.exe /nologo atl_probe.c /Fe:atl_probe.exe /link atls.lib
+          } finally {
+            Pop-Location
+          }
+          Write-Host 'ATL x64 link preflight passed; probe was not executed.'
+          cmake --version
+          ninja --version
+          nasm -v
+          rustup update stable --no-self-update
+          rustup target add $env:SHINKI_BUILD_TARGET
+          rustc -Vv
+          cargo build --locked --release --target $env:SHINKI_BUILD_TARGET -p shinki-emu-manager
+          $exe = "target\$env:SHINKI_BUILD_TARGET\release\shinki-emu-manager.exe"
+          if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Expected Manager binary was not produced: $exe" }
+          $artifact = Join-Path $env:RUNNER_TEMP 'shinki-manager-build'
+          New-Item -ItemType Directory -Path $artifact | Out-Null
+          Copy-Item -LiteralPath $exe -Destination $artifact
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+          @("source=$actual", "target=$env:SHINKI_BUILD_TARGET", "sha256=$hash") | Set-Content -LiteralPath (Join-Path $artifact 'build-receipt.txt') -Encoding ascii
+          "Manager compiled from $actual; $env:SHINKI_BUILD_TARGET; SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload unsigned compile result
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shinkiemu-manager-win-x64-6184531
+          path: ${{ runner.temp }}/shinki-manager-build
+          if-no-files-found: error
+          retention-days: 7
