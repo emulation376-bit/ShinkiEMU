@@ -2,7 +2,7 @@ name: Fork Manager Windows x64 build only
 on:
   push:
     branches:
-      - dot/manager-win-x64-6184531
+      - dot/manager-win-x64-layout2-f1953b67
     paths:
       - .github/workflows/fork-manager-win-x64.yml
 
@@ -16,14 +16,15 @@ jobs:
     timeout-minutes: 360
     env:
       CARGO_INCREMENTAL: '0'
-      SHINKI_SOURCE_COMMIT: '6184531a5a0bb1ec10db52d8894180068666c950'
+      SHINKI_SOURCE_COMMIT: 'f1953b67870d081395088308353e997ad7f81c06'
+      SHINKI_COREKIT_COMMIT: 'e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922'
       SHINKI_BUILD_TARGET: 'x86_64-pc-windows-msvc'
     steps:
       - name: Check out the pinned official source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: Project-Shinkirou/ShinkiEMU
-          ref: '6184531a5a0bb1ec10db52d8894180068666c950'
+          ref: 'f1953b67870d081395088308353e997ad7f81c06'
           lfs: true
           persist-credentials: false
       - name: NASM
@@ -37,6 +38,9 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $actual = (git rev-parse HEAD).Trim()
           if ($actual -cne $env:SHINKI_SOURCE_COMMIT) { throw "Wrong source commit: $actual" }
+          $workspaceManifest = Get-Content -Raw -LiteralPath 'Cargo.toml'
+          $lockfile = Get-Content -Raw -LiteralPath 'Cargo.lock'
+          if (!$workspaceManifest.Contains($env:SHINKI_COREKIT_COMMIT) -or !$lockfile.Contains($env:SHINKI_COREKIT_COMMIT)) { throw 'CoreKit pin mismatch' }
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.ATL -property installationPath | Select-Object -First 1)
           if (-not $vs) { throw 'MSVC x64 + ATL components were not found' }
@@ -68,12 +72,12 @@ jobs:
           New-Item -ItemType Directory -Path $artifact | Out-Null
           Copy-Item -LiteralPath $exe -Destination $artifact
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
-          @("source=$actual", "target=$env:SHINKI_BUILD_TARGET", "sha256=$hash") | Set-Content -LiteralPath (Join-Path $artifact 'build-receipt.txt') -Encoding ascii
+          @("source=$actual", "corekit=$env:SHINKI_COREKIT_COMMIT", "target=$env:SHINKI_BUILD_TARGET", "sha256=$hash") | Set-Content -LiteralPath (Join-Path $artifact 'build-receipt.txt') -Encoding ascii
           "Manager compiled from $actual; $env:SHINKI_BUILD_TARGET; SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
       - name: Upload unsigned compile result
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: shinkiemu-manager-win-x64-6184531
+          name: shinkiemu-manager-win-x64-layout2-f1953b67
           path: ${{ runner.temp }}/shinki-manager-build
           if-no-files-found: error
           retention-days: 7
