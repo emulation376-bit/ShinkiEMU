@@ -15,6 +15,7 @@ pub(super) fn recognize<T: DetectionTree>(
     let siglus = SelectedRoot::select(scan, root, &directory.files)?;
     directory.inspect_files(scan, root, &siglus)?;
 
+    scan.stcm2(root, &directory.files, &directory.children)?;
     scan.musica(root, &directory.files, has_state_directory)?;
     scan.loose_krkr(root, &directory.files)?;
     scan.ons(root, &directory.files)?;
