@@ -2,7 +2,7 @@ name: Fork Manager Windows x64 build only
 on:
   push:
     branches:
-      - dot/manager-win-x64-layout2-f1953b67
+      - dot/manager-win-x64-layout2-stcm2-7f4d69dc
     paths:
       - .github/workflows/fork-manager-win-x64.yml
 
@@ -16,15 +16,17 @@ jobs:
     timeout-minutes: 360
     env:
       CARGO_INCREMENTAL: '0'
-      SHINKI_SOURCE_COMMIT: 'f1953b67870d081395088308353e997ad7f81c06'
+      SHINKI_SOURCE_COMMIT: '7f4d69dc83607e9d2e00c76ccce72d8c309e0687'
+      SHINKI_UPSTREAM_COMMIT: 'f1953b67870d081395088308353e997ad7f81c06'
       SHINKI_COREKIT_COMMIT: 'e1de471b7ae6c54a6c1e7fe1b9f1f27cec92d922'
       SHINKI_BUILD_TARGET: 'x86_64-pc-windows-msvc'
     steps:
-      - name: Check out the pinned official source
+      - name: Check out the reviewed fork source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          repository: Project-Shinkirou/ShinkiEMU
-          ref: 'f1953b67870d081395088308353e997ad7f81c06'
+          repository: emulation376-bit/ShinkiEMU
+          ref: '7f4d69dc83607e9d2e00c76ccce72d8c309e0687'
+          fetch-depth: 2
           lfs: true
           persist-credentials: false
       - name: NASM
@@ -38,6 +40,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $actual = (git rev-parse HEAD).Trim()
           if ($actual -cne $env:SHINKI_SOURCE_COMMIT) { throw "Wrong source commit: $actual" }
+          $parent = (git rev-parse 'HEAD^').Trim()
+          if ($parent -cne $env:SHINKI_UPSTREAM_COMMIT) { throw "Wrong upstream parent: $parent" }
           $workspaceManifest = Get-Content -Raw -LiteralPath 'Cargo.toml'
           $lockfile = Get-Content -Raw -LiteralPath 'Cargo.lock'
           if (!$workspaceManifest.Contains($env:SHINKI_COREKIT_COMMIT) -or !$lockfile.Contains($env:SHINKI_COREKIT_COMMIT)) { throw 'CoreKit pin mismatch' }
@@ -65,6 +69,11 @@ jobs:
           rustup update stable --no-self-update
           rustup target add $env:SHINKI_BUILD_TARGET
           rustc -Vv
+          $testLog = Join-Path $env:RUNNER_TEMP 'stcm2-probe-tests.log'
+          cargo test --locked --release --target $env:SHINKI_BUILD_TARGET -p shinki-emu-probe --lib detection::stcm2::tests 2>&1 | Tee-Object -FilePath $testLog
+          if ($LASTEXITCODE -ne 0) { throw 'STCM2 probe tests failed' }
+          $tested = Get-Content -Raw -LiteralPath $testLog
+          if ($tested -notmatch 'test result:\s+ok\.\s+4 passed;\s+0 failed;\s+0 ignored;') { throw 'Expected exactly four STCM2 probe tests to pass' }
           cargo build --locked --release --target $env:SHINKI_BUILD_TARGET -p shinki-emu-manager
           $exe = "target\$env:SHINKI_BUILD_TARGET\release\shinki-emu-manager.exe"
           if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Expected Manager binary was not produced: $exe" }
@@ -72,12 +81,12 @@ jobs:
           New-Item -ItemType Directory -Path $artifact | Out-Null
           Copy-Item -LiteralPath $exe -Destination $artifact
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
-          @("source=$actual", "corekit=$env:SHINKI_COREKIT_COMMIT", "target=$env:SHINKI_BUILD_TARGET", "sha256=$hash") | Set-Content -LiteralPath (Join-Path $artifact 'build-receipt.txt') -Encoding ascii
+          @("source=$actual", "upstream=$parent", "probe_tests=4/4", "corekit=$env:SHINKI_COREKIT_COMMIT", "target=$env:SHINKI_BUILD_TARGET", "sha256=$hash") | Set-Content -LiteralPath (Join-Path $artifact 'build-receipt.txt') -Encoding ascii
           "Manager compiled from $actual; $env:SHINKI_BUILD_TARGET; SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
       - name: Upload unsigned compile result
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: shinkiemu-manager-win-x64-layout2-f1953b67
+          name: shinkiemu-manager-win-x64-layout2-stcm2-7f4d69dc
           path: ${{ runner.temp }}/shinki-manager-build
           if-no-files-found: error
           retention-days: 7
