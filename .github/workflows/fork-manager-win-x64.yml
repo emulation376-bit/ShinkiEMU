@@ -30,6 +30,54 @@ jobs:
           fetch-depth: 2
           lfs: true
           persist-credentials: false
+      - name: Preflight pinned official DXC runtime and licenses
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $dxcLock = Get-Content -Raw -LiteralPath 'Assets/Effects/dxc.lock.json' | ConvertFrom-Json
+          if ($dxcLock.name -cne 'DirectXShaderCompiler' -or $dxcLock.version -cne '1.9.2609' -or
+              $dxcLock.asset -cne 'dxc_2026_09_29.zip' -or
+              $dxcLock.url -cne 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/dxc_2026_09_29.zip' -or
+              $dxcLock.sha256 -cne 'ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1' -or
+              $dxcLock.library -cne 'bin\x64\dxcompiler.dll' -or $dxcLock.validator -cne 'bin\x64\dxil.dll') { throw 'Unexpected official DXC lock' }
+          # .cargo/config.toml selects the workspace .work directory; pinned CoreKit
+          # inputs::download_checked uses downloads/<digest>/<asset> and rechecks SHA-256.
+          $workRoot = Join-Path $env:GITHUB_WORKSPACE '.work'
+          $download = Join-Path $workRoot "downloads/$($dxcLock.sha256)"
+          New-Item -ItemType Directory -Force -Path $download | Out-Null
+          $zip = Join-Path $download $dxcLock.asset
+          if (!(Test-Path -LiteralPath $zip -PathType Leaf)) {
+            Invoke-WebRequest -Uri $dxcLock.url -UserAgent 'Project-Shinkirou-build' -OutFile $zip
+          }
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -cne $dxcLock.sha256) { throw 'DXC archive digest mismatch' }
+          $runtime = Join-Path $env:RUNNER_TEMP 'shinki-dxc-verified'
+          New-Item -ItemType Directory -Path $runtime | Out-Null
+          $members = @(
+            @{ entry = $dxcLock.library; name = 'dxcompiler.dll'; hash = '0689e2fee0a1c9df8662a59680469f24e2a3ad7ce6bbbcc9284f7a83172bfc59' },
+            @{ entry = $dxcLock.validator; name = 'dxil.dll'; hash = '64be2368211d257a038a7d4ea6bb3e24c878eb8d588c7b8414fccf759b69c2ac' },
+            @{ entry = 'LICENSE-MS.txt'; name = 'LICENSE-MS.txt'; hash = '734f72f239fe7b07b4c7203f294c1a7ce27095687278bab7e56d630d7c672963' },
+            @{ entry = 'LICENSE-LLVM.txt'; name = 'LICENSE-LLVM.txt'; hash = '729615317e28dd03907e46f0fc3b5e88f7853cee61d1a1471d2749335516b46f' },
+            @{ entry = 'LICENCE-MIT.txt'; name = 'LICENCE-MIT.txt'; hash = '903df5512f7d02609fed0c780a9b704f5a3eeb6e4d84ebe42a29845c81899a3c' }
+          )
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            foreach ($member in $members) {
+              # CoreKit uses raw ZIP entry names, including literal backslashes.
+              $entries = @($archive.Entries | Where-Object FullName -CEQ $member.entry)
+              if ($entries.Count -ne 1) { throw "Missing or duplicate DXC entry: $($member.entry)" }
+              $entry = $entries[0]
+              if ($entry.Length -le 0 -or (($entry.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000 -or ($entry.ExternalAttributes -band 0x10)) { throw "Invalid DXC entry: $($member.entry)" }
+              $destination = Join-Path $runtime $member.name
+              [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination, $false)
+              if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant() -cne $member.hash) { throw "DXC file digest mismatch: $($member.name)" }
+            }
+          } finally {
+            $archive.Dispose()
+          }
+          "SHINKI_EMU_WORK_ROOT=$workRoot" >> $env:GITHUB_ENV
+          "DXC archive and all five official runtime/license members verified before compilation: $($dxcLock.sha256)" >> $env:GITHUB_STEP_SUMMARY
       - name: NASM
         uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1
         with:
@@ -81,25 +129,57 @@ jobs:
           cargo build --locked --release --target $env:SHINKI_BUILD_TARGET -p shinki-emu-manager
           $exe = "target\$env:SHINKI_BUILD_TARGET\release\shinki-emu-manager.exe"
           if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Expected Manager binary was not produced: $exe" }
+          $artifact = Join-Path $env:RUNNER_TEMP 'shinki-manager-compile-only'
+          New-Item -ItemType Directory -Path $artifact | Out-Null
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+          $copy = Join-Path $artifact 'shinki-emu-manager.exe'
+          Copy-Item -LiteralPath $exe -Destination $copy
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $copy).Hash.ToLowerInvariant() -cne $hash -or (Get-Item -LiteralPath $copy).Length -le 0) { throw 'Manager artifact copy failed' }
+          @("source=$actual", "upstream=$parent", "probe_tests=4/4", "corekit=$env:SHINKI_COREKIT_COMMIT", "roukaku=$env:SHINKI_ROUKAKU_COMMIT", "target=$env:SHINKI_BUILD_TARGET", "sha256=$hash", "artifact_kind=compile-only-not-runtime-package") | Set-Content -LiteralPath (Join-Path $artifact 'build-receipt.txt') -Encoding ascii
+          "Manager compiled from $actual; $env:SHINKI_BUILD_TARGET; SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
+      - name: Preserve unsigned EXE and source receipt before packaging
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shinkiemu-manager-win-x64-layout2-stcm2-5a1e1cf-compile-only
+          path: ${{ runner.temp }}/shinki-manager-compile-only
+          if-no-files-found: error
+          retention-days: 7
+      - name: Assemble complete unsigned local test runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $compiled = Join-Path $env:RUNNER_TEMP 'shinki-manager-compile-only'
+          $runtime = Join-Path $env:RUNNER_TEMP 'shinki-dxc-verified'
           $artifact = Join-Path $env:RUNNER_TEMP 'shinki-manager-build'
           New-Item -ItemType Directory -Path $artifact | Out-Null
+          $receipt = @(Get-Content -LiteralPath (Join-Path $compiled 'build-receipt.txt'))
+          $exe = Join-Path $compiled 'shinki-emu-manager.exe'
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ("sha256=$hash" -cnotin $receipt -or "source=$env:SHINKI_SOURCE_COMMIT" -cnotin $receipt -or 'probe_tests=4/4' -cnotin $receipt) { throw 'Compile receipt mismatch' }
           Copy-Item -LiteralPath $exe -Destination $artifact
-          $nativeRoot = "target\$env:SHINKI_BUILD_TARGET\release\build"
-          $dxc = @(Get-ChildItem -LiteralPath $nativeRoot -Directory -Filter 'shinki-emu-manager-*' | ForEach-Object { Join-Path $_.FullName 'out\dxc' } | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
-          if ($dxc.Count -ne 1) { throw 'Expected one official DXC output directory' }
-          foreach ($file in @('dxcompiler.dll', 'dxil.dll', 'LICENSE-MS.txt', 'LICENSE-LLVM.txt', 'LICENCE-MIT.txt')) {
-            $path = Join-Path $dxc[0] $file
-            if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Official DXC runtime input missing: $file" }
-            Copy-Item -LiteralPath $path -Destination $artifact
-          }
+          if ((Get-FileHash -LiteralPath (Join-Path $artifact 'shinki-emu-manager.exe') -Algorithm SHA256).Hash.ToLowerInvariant() -cne $hash) { throw 'Manager package copy mismatch' }
           $dxcLock = Get-Content -Raw -LiteralPath 'Assets/Effects/dxc.lock.json' | ConvertFrom-Json
-          if ($dxcLock.sha256 -cne 'ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1') { throw 'Unexpected DXC pin' }
-          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
-          $dxcompilerHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $artifact 'dxcompiler.dll')).Hash.ToLowerInvariant()
-          $dxilHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $artifact 'dxil.dll')).Hash.ToLowerInvariant()
-          @("source=$actual", "upstream=$parent", "probe_tests=4/4", "corekit=$env:SHINKI_COREKIT_COMMIT", "roukaku=$env:SHINKI_ROUKAKU_COMMIT", "target=$env:SHINKI_BUILD_TARGET", "sha256=$hash", "dxc_archive=$($dxcLock.sha256)", "dxcompiler_sha256=$dxcompilerHash", "dxil_sha256=$dxilHash") | Set-Content -LiteralPath (Join-Path $artifact 'build-receipt.txt') -Encoding ascii
-          "Manager compiled from $actual; $env:SHINKI_BUILD_TARGET; SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
-      - name: Upload unsigned compile result
+          $archive = Join-Path $env:SHINKI_EMU_WORK_ROOT "downloads/$($dxcLock.sha256)/$($dxcLock.asset)"
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -cne $dxcLock.sha256) { throw 'DXC archive digest mismatch after compilation' }
+          $files = [ordered]@{
+            'dxcompiler.dll' = '0689e2fee0a1c9df8662a59680469f24e2a3ad7ce6bbbcc9284f7a83172bfc59'
+            'dxil.dll' = '64be2368211d257a038a7d4ea6bb3e24c878eb8d588c7b8414fccf759b69c2ac'
+            'LICENSE-MS.txt' = '734f72f239fe7b07b4c7203f294c1a7ce27095687278bab7e56d630d7c672963'
+            'LICENSE-LLVM.txt' = '729615317e28dd03907e46f0fc3b5e88f7853cee61d1a1471d2749335516b46f'
+            'LICENCE-MIT.txt' = '903df5512f7d02609fed0c780a9b704f5a3eeb6e4d84ebe42a29845c81899a3c'
+          }
+          foreach ($file in $files.Keys) {
+            $path = Join-Path $runtime $file
+            Copy-Item -LiteralPath $path -Destination $artifact
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $artifact $file)).Hash.ToLowerInvariant() -cne $files[$file]) { throw "DXC package file mismatch: $file" }
+          }
+          $receipt = @($receipt | Where-Object { $_ -cne 'artifact_kind=compile-only-not-runtime-package' })
+          $receipt += @("artifact_kind=unsigned-local-test-runtime", "dxc_archive=$($dxcLock.sha256)", "dxcompiler_sha256=$($files['dxcompiler.dll'])", "dxil_sha256=$($files['dxil.dll'])", "dxc_license_ms_sha256=$($files['LICENSE-MS.txt'])", "dxc_license_llvm_sha256=$($files['LICENSE-LLVM.txt'])", "dxc_license_mit_sha256=$($files['LICENCE-MIT.txt'])")
+          $receipt | Set-Content -LiteralPath (Join-Path $artifact 'build-receipt.txt') -Encoding ascii
+          $expected = @('shinki-emu-manager.exe', 'build-receipt.txt') + @($files.Keys)
+          $actual = @(Get-ChildItem -LiteralPath $artifact -Force | Select-Object -ExpandProperty Name)
+          if ($actual.Count -ne $expected.Count -or @(Compare-Object -ReferenceObject $expected -DifferenceObject $actual -CaseSensitive).Count -ne 0) { throw 'Unexpected test package roster' }
+      - name: Upload complete unsigned local test runtime
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: shinkiemu-manager-win-x64-layout2-stcm2-5a1e1cf
