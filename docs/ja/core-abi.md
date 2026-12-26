@@ -39,11 +39,11 @@ Manager は `INPUT_POINTER_CANCEL` を送信する前に `shinki.emu.input_point
 
 読み取り専用のディレクトリ識別は独立クレート `shinki-emu-probe`（`Source/Manager/shinki-emu-probe/src/detection/`）で実装されています。`shinki_emu_probe::detection::detect_game_directory(&Path, &NativeCancellation)` は `Result<Vec<EngineDetection>, DetectionError>` を返します。同モジュールは抽象読み取り専用ファイルツリー trait `DetectionTree` に基づく `detect_game_tree` も提供しており、Android SAF などのプラットフォーム別ファイルプロバイダーも同じ形式ルールと読み込み上限を共有できます。一致結果には `family_id` と `format`（および任意の宣言的一致情報）のみが含まれ、インストール済みプラグインやネイティブの `FamilyProbeCandidate` レポートには依存しません。同じ系統（family）ごとに最大 1 件を `family_id` 順で返し、複数系統が検出された場合は呼び出し側が選択します。空配列は未識別を意味します。系統の識別、コア実装の互換性、実際の実行成功はそれぞれ切り離して判定します。
 
-識別対象はゲームルートおよび `Data`、`GameData`、`Data/pack`、`StartData`、`game`、`USRDIR` で、ディレクトリ名の大文字・小文字は区別しません。スキャンではリンクと特殊ファイルをスキップし、最大 **4,096** 項目の列挙と **1,024** ファイルの読み込みに制限します。物理読み込みの上限は合計 **32 MiB**、開いたファイルハンドル 1 つあたりの累計読み込み上限は **16 MiB** です。再オープンした解析段階も合計枠を共有します。読み込みと解析の各段階でキャンセルフラグを確認しますが、ブロック中のファイルシステム呼び出しは強制中断できません。実際の I/O 失敗、キャンセル、読み込み上限超過はエラーを返し、部分的な候補の返却や未一致キャッシュへの書き込みは行いません。破損・切り詰められた候補は除外しつつ、ほかのファイルの検査を継続します。ルール変更時には `detection::CACHE_VERSION`（現在は **`18`**）を更新し、キャッシュはディレクトリ内容の変更も追跡します。
+識別対象はゲームルートおよび `Data`、`GameData`、`Data/pack`、`StartData`、`game`、`USRDIR` で、ディレクトリ名の大文字・小文字は区別しません。スキャンではリンクと特殊ファイルをスキップし、最大 **4,096** 項目の列挙と **1,024** ファイルの読み込みに制限します。物理読み込みの上限は合計 **32 MiB**、開いたファイルハンドル 1 つあたりの累計読み込み上限は **16 MiB** です。再オープンした解析段階も合計枠を共有します。読み込みと解析の各段階でキャンセルフラグを確認しますが、ブロック中のファイルシステム呼び出しは強制中断できません。実際の I/O 失敗、キャンセル、読み込み上限超過はエラーを返し、部分的な候補の返却や未一致キャッシュへの書き込みは行いません。破損・切り詰められた候補は除外しつつ、ほかのファイルの検査を継続します。ルール変更時には `detection::CACHE_VERSION`（現在は **`22`**）を更新し、キャッシュはディレクトリ内容の変更も追跡します。
 
 識別処理では `Select.ini` 内の最初の有効な TAB 区切りレコードによるアクティブ append ディレクトリも解決し、範囲外パスやリンクを拒否します。検証済みの Musica 鍵を用いてアーカイブ別名や入れ子別名を有界探索し、パッチ受領書が宣言する制限付きの profile/archive/loose-script パスも解決します。PAZ の連続する `A`–`Z` ボリュームは同一の論理ストリームとして読み込み、上記の上限を共有します。これらのルールは特定のフォーマット構造を対象とするものであり、プログラムを実行せずにエンジンが受理する全入力を網羅できることを意味しません。
 
-Manager は [`build/engine-families.toml`](../../build/engine-families.toml) に計 **101** の識別済みエンジン系統を管理しています。`build/cores.toml` に関連する主な系統の識別根拠は次のとおりです。
+Manager は [`build/engine-families.toml`](../../build/engine-families.toml) に計 **102** の識別済みエンジン系統を管理しています。`build/cores.toml` に関連する主な系統の識別根拠は次のとおりです。
 
 | Family ID | 確認内容 | 対象範囲 |
 | --- | --- | --- |
@@ -61,10 +61,11 @@ Manager は [`build/engine-families.toml`](../../build/engine-families.toml) に
 | `adv32` | ルートの `AdvData/MES/start.mes`（大文字・小文字を区別しない）、対応 MES バージョンマーカー、有効なエントリーオフセット表 | 命令と入口が命令境界上にあるかは選択したコアが起動時に検証 |
 | `leaf-lscr` | 候補ディレクトリ直下の KCAP または LAC アーカイブの索引が有効で、同名の空でない BNR/TXT シナリオ対を含むこと | EXE や作品名に依存しない。アーカイブ内容と起動リソースは選択したコアが検証 |
 | `mages` | MPK v2 の有界な完全索引とリソース範囲。Steam/PC 版でルートに `game.exe` がある場合は、対になる `USRDIR/script.mpk` + `USRDIR/system.mpk` または `data/script.cpk` + `data/mes00.cpk`（CRI CPK）を検証 | アーカイブ構造で系統を判定するが、Impacto が選ぶ実行 profile の利用可否までは保証しない |
+| `stcm2` | 灞曢枊鍏堛儷銉笺儓銇?`control.nacp` 銇?`romfs`銆佸钩鏂囥伄 CPK/TOC 绱㈠紩銆併偣銈儶銉椼儓銈兗銈偆銉栧厛闋?8 闋呯洰涓伄鐙珛銇椼仧 2 鍊嬨伄 STCM2L v2 銉樸儍銉€銉?| 灞曢枊鍏堛儷銉笺儓銇伩銈掑€欒銇ㄣ仚銈嬨€傞潪鍦х府銉樸儍銉€銉笺伨銇熴伅 CRILAYLA 銇仢銇伨銇炬牸绱嶃仌銈屻仧鍏堥牠閮ㄣ倰纰鸿獚銇椼€佸睍闁嬨兓銉儶銉笺偣鐓у悎銇銈忋仾銇勩€傘儶銉兗銈广伅璧峰嫊鏅傘伀閬告姙銈炽偄銇屾瑷笺仚銈?|
 | `renpy` | RPA2/3、RPC2、または旧 zlib-RPYC 内の完全な pickle opcode 列が宣言するシリアライズ済み `renpy.ast` オブジェクト | バイト列のみ検査し、pickle の import・構築・実行は行わない。汎用 zlib/pickle、RPA1、純ソース構成は未識別 |
 | `onscripter` | ルートで優先順に `0.txt`、`00.txt`、`nscr_sec.dat`、`nscript.dat` を検査（テキストスクリプトは必要に応じて番号付き分冊を継続読み込みし、`*define` → `game` → `*start` を検証）、任意で `arc.nsa`/`arc.sar` アーカイブ索引を検証。`crysirror-onscripter` で実行可能 | 外部鍵テーブルを要する `nscript.___` は未識別。具体的なスクリプト互換性はコア側の検証に委ねる |
 
-Manager は YU-RIS の YPF、Yuka System の YKC、Shiina Rio の WARC、LiveMaker の VF、EntisGLS の CSX、LC-Script Engine の関連アーカイブと索引といったクラシック形式も識別し、`build/engine-families.toml` の全 101 系統をカバーしています。シグネチャ、索引範囲、関連ファイルを検証し、表示名は [VNDB エンジン表](https://dl.vndb.org/dump/)に基づきます。フォーマット仕様は [GARbro](https://github.com/morkt/GARbro/tree/b09ee4570ccb1daf6ac56710ee8934dc0b8baeb0/ArcFormats)、[FuckGalEngine](https://github.com/Inori/FuckGalEngine/tree/c966c2bf82975d078beb3b9c0b53f7390d3618d9)、[VNTranslationTools](https://github.com/arcusmaximus/VNTranslationTools/tree/36fbe909d02f2e9bb187443e03e2df595f56bfec/VNTextPatch.Shared/Scripts) を参照しています。
+Manager は YU-RIS の YPF、Yuka System の YKC、Shiina Rio の WARC、LiveMaker の VF、EntisGLS の CSX、LC-Script Engine の関連アーカイブと索引といったクラシック形式も識別し、`build/engine-families.toml` の全 102 系統をカバーしています。シグネチャ、索引範囲、関連ファイルを検証し、表示名は [VNDB エンジン表](https://dl.vndb.org/dump/)に基づきます。フォーマット仕様は [GARbro](https://github.com/morkt/GARbro/tree/b09ee4570ccb1daf6ac56710ee8934dc0b8baeb0/ArcFormats)、[FuckGalEngine](https://github.com/Inori/FuckGalEngine/tree/c966c2bf82975d078beb3b9c0b53f7390d3618d9)、[VNTranslationTools](https://github.com/arcusmaximus/VNTranslationTools/tree/36fbe909d02f2e9bb187443e03e2df595f56bfec/VNTextPatch.Shared/Scripts) を参照しています。
 
 CrySirror の 33 個の論理コアは 1 つの動的ライブラリを共有します。上表で既に対応している `qlie` や `onscripter` 以外の系統について、Manager は以下のインストール構成から作品を識別します。すべてのルールでディレクトリ走査の上限を共有します。
 

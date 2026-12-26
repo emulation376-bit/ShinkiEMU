@@ -39,11 +39,11 @@ Manager 在发送 `INPUT_POINTER_CANCEL` 前会先协商 `shinki.emu.input_point
 
 只读目录识别由独立 crate `shinki-emu-probe`（`Source/Manager/shinki-emu-probe/src/detection/`）实现。`shinki_emu_probe::detection::detect_game_directory(&Path, &NativeCancellation)` 返回 `Result<Vec<EngineDetection>, DetectionError>`；同模块还提供基于抽象只读文件树 trait `DetectionTree` 的 `detect_game_tree`，供 Android SAF 等平台文件提供方复用相同的格式规则与读取预算。匹配结果只含 `family_id` 与 `format`（及可选的声明式匹配信息），不依赖已安装插件，也不使用原生 `FamilyProbeCandidate` 报告。每个家族最多返回一项，按 `family_id` 排序；出现多个家族时交由调用方选择，空数组表示未识别。家族识别、核心实现兼容性与实际运行成功分开判断。
 
-识别范围涵盖游戏根目录及 `Data`、`GameData`、`Data/pack`、`StartData`、`game`、`USRDIR`，目录名不区分大小写。扫描跳过链接和特殊文件，最多枚举 **4,096** 个条目、读取 **1,024** 个文件，总物理读取上限为 **32 MiB**，单个打开的文件句柄累计读取上限为 **16 MiB**；重新打开的解析阶段共用总额度。读取和解析阶段之间会检查取消标志，阻塞中的文件系统调用不会被强行中断。真实 I/O 失败、取消和读取超限返回错误，不返回部分候选，也不能写入未匹配缓存。坏格式和截断候选不命中，但继续检查其他文件。规则变更时递增 `detection::CACHE_VERSION`（当前为 **`18`**），缓存同时跟踪目录内容变化。
+识别范围涵盖游戏根目录及 `Data`、`GameData`、`Data/pack`、`StartData`、`game`、`USRDIR`，目录名不区分大小写。扫描跳过链接和特殊文件，最多枚举 **4,096** 个条目、读取 **1,024** 个文件，总物理读取上限为 **32 MiB**，单个打开的文件句柄累计读取上限为 **16 MiB**；重新打开的解析阶段共用总额度。读取和解析阶段之间会检查取消标志，阻塞中的文件系统调用不会被强行中断。真实 I/O 失败、取消和读取超限返回错误，不返回部分候选，也不能写入未匹配缓存。坏格式和截断候选不命中，但继续检查其他文件。规则变更时递增 `detection::CACHE_VERSION`（当前为 **`22`**），缓存同时跟踪目录内容变化。
 
 识别流程还会解析 `Select.ini` 首条合法 TAB 分隔记录的活动 append 目录，拒绝越界和链接路径。验证过的 Musica 密钥可用于有界发现归档别名及嵌套别名；补丁回执提供受限的 profile/archive/loose-script 路径。PAZ 的连续 `A`–`Z` 分卷按同一逻辑流读取，沿用上述预算。各项规则覆盖特定格式结构，不代表在不执行程序的条件下能够穷举引擎接受的全部输入。
 
-Manager 在 [`build/engine-families.toml`](../../build/engine-families.toml) 中共维护 **101** 个已识别引擎家族。`build/cores.toml` 涉及的主要家族识别依据如下：
+Manager 在 [`build/engine-families.toml`](../../build/engine-families.toml) 中共维护 **102** 个已识别引擎家族。`build/cores.toml` 涉及的主要家族识别依据如下：
 
 | Family ID | 检查内容 | 覆盖边界 |
 | --- | --- | --- |
@@ -61,10 +61,11 @@ Manager 在 [`build/engine-families.toml`](../../build/engine-families.toml) 中
 | `adv32` | 根目录的 `AdvData/MES/start.mes`（不区分大小写）、受支持的 MES 版本标记和有效的入口偏移表 | 指令与入口是否落在指令边界上，由选定核心在启动时校验 |
 | `leaf-lscr` | 候选目录直属的 KCAP 或 LAC 归档索引有效，且包含同名、非空的 BNR/TXT 剧本配对 | 不依赖 EXE 或作品名；归档内容与启动资源由所选核心验证 |
 | `mages` | MPK v2 有界完整索引和资源范围；Steam/PC 版根目录存在 `game.exe` 时，校验成对的 `USRDIR/script.mpk` + `USRDIR/system.mpk` 或 `data/script.cpk` + `data/mes00.cpk`（CRI CPK） | 归档结构证明家族，不代表 Impacto 选定运行 profile 可用 |
+| `stcm2` | 瀵煎嚭鏍圭洰褰曞寘鍚?`control.nacp` 鍜?`romfs`锛涙牎楠屾槑鏂?CPK/TOC 绱㈠紩锛屼互鍙婂墽鏈綊妗ｅ墠鍏釜鎴愬憳涓殑涓や釜鐙珛 STCM2L v2 鏂囦欢澶?| 浠呭皢瀵煎嚭鏍圭洰褰曞垪涓哄€欓€夈€傛鏌ュ師濮嬫枃浠跺ご鎴?CRILAYLA 涓師鏍蜂繚瀛樼殑鍓嶇紑锛屼笉瑙ｅ帇銆佷笉鍖归厤鍙戣鐗堬紱鐢遍€夊畾鏍稿績鍦ㄥ惎鍔ㄦ椂楠岃瘉鍙戣鐗?|
 | `renpy` | RPA2/3、RPC2，或旧 zlib-RPYC 中完整 pickle opcode 流声明的序列化 `renpy.ast` 对象 | 只检查字节，不导入、构造或执行 pickle；通用 zlib/pickle、RPA1、纯源码保持未知 |
 | `onscripter` | 根目录按优先级检查 `0.txt`、`00.txt`、`nscr_sec.dat`、`nscript.dat`（文本脚本按需续读编号分卷，校验 `*define` → `game` → `*start`），并可选校验 `arc.nsa`/`arc.sar` 归档索引；可由 `crysirror-onscripter` 执行 | 需外部密钥表的 `nscript.___` 保持未知；具体脚本兼容性留给核心验证 |
 
-Manager 同时识别 YU-RIS 的 YPF、Yuka System 的 YKC、Shiina Rio 的 WARC、LiveMaker 的 VF、EntisGLS 的 CSX、LC-Script Engine 的配套归档和索引等经典格式，覆盖 `build/engine-families.toml` 中的全部 101 个家族。识别检查签名、索引范围或配套文件，显示名称取自 [VNDB 引擎表](https://dl.vndb.org/dump/)。格式依据参考 [GARbro](https://github.com/morkt/GARbro/tree/b09ee4570ccb1daf6ac56710ee8934dc0b8baeb0/ArcFormats)、[FuckGalEngine](https://github.com/Inori/FuckGalEngine/tree/c966c2bf82975d078beb3b9c0b53f7390d3618d9) 和 [VNTranslationTools](https://github.com/arcusmaximus/VNTranslationTools/tree/36fbe909d02f2e9bb187443e03e2df595f56bfec/VNTextPatch.Shared/Scripts)。
+Manager 同时识别 YU-RIS 的 YPF、Yuka System 的 YKC、Shiina Rio 的 WARC、LiveMaker 的 VF、EntisGLS 的 CSX、LC-Script Engine 的配套归档和索引等经典格式，覆盖 `build/engine-families.toml` 中的全部 102 个家族。识别检查签名、索引范围或配套文件，显示名称取自 [VNDB 引擎表](https://dl.vndb.org/dump/)。格式依据参考 [GARbro](https://github.com/morkt/GARbro/tree/b09ee4570ccb1daf6ac56710ee8934dc0b8baeb0/ArcFormats)、[FuckGalEngine](https://github.com/Inori/FuckGalEngine/tree/c966c2bf82975d078beb3b9c0b53f7390d3618d9) 和 [VNTranslationTools](https://github.com/arcusmaximus/VNTranslationTools/tree/36fbe909d02f2e9bb187443e03e2df595f56bfec/VNTextPatch.Shared/Scripts)。
 
 CrySirror 的 33 个逻辑核心共用一个动态库。除上表已覆盖的 `qlie`、`onscripter` 等家族外，Manager 按下列安装布局识别其余作品，所有规则共用目录扫描预算：
 
