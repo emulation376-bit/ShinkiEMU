@@ -1,0 +1,108 @@
+name: Fork Manager Windows x64 build only
+on:
+  push:
+    branches:
+      - dot/manager-win-x64-layout2-stcm2-5a1e1cf-20261226
+    paths:
+      - .github/workflows/fork-manager-win-x64.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'emulation376-bit/ShinkiEMU'
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      CARGO_INCREMENTAL: '0'
+      SHINKI_SOURCE_COMMIT: '7cdd1bbab1fb664f66ece0c8fccb36427721baef'
+      SHINKI_UPSTREAM_COMMIT: '5a1e1cf77f085a168fb3403d3f02bd8592adf311'
+      SHINKI_COREKIT_COMMIT: 'd6606c3ba475ada1dc6947c883eb70a29b8c57e4'
+      SHINKI_ROUKAKU_COMMIT: 'ff990a944414a4a518163dea42ac31315f1ade55'
+      SHINKI_BUILD_TARGET: 'x86_64-pc-windows-msvc'
+    steps:
+      - name: Check out the reviewed fork source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: emulation376-bit/ShinkiEMU
+          ref: '7cdd1bbab1fb664f66ece0c8fccb36427721baef'
+          fetch-depth: 2
+          lfs: true
+          persist-credentials: false
+      - name: NASM
+        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1
+        with:
+          version: '3.02'
+      - name: Verify source, smoke-link ATL, and compile Manager
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $actual = (git rev-parse HEAD).Trim()
+          if ($actual -cne $env:SHINKI_SOURCE_COMMIT) { throw "Wrong source commit: $actual" }
+          $parent = (git rev-parse 'HEAD^').Trim()
+          if ($parent -cne $env:SHINKI_UPSTREAM_COMMIT) { throw "Wrong upstream parent: $parent" }
+          $workspaceManifest = Get-Content -Raw -LiteralPath 'Cargo.toml'
+          $lockfile = Get-Content -Raw -LiteralPath 'Cargo.lock'
+          if (!$workspaceManifest.Contains($env:SHINKI_COREKIT_COMMIT) -or !$lockfile.Contains($env:SHINKI_COREKIT_COMMIT)) { throw 'CoreKit pin mismatch' }
+          if (!$workspaceManifest.Contains($env:SHINKI_ROUKAKU_COMMIT) -or !$lockfile.Contains($env:SHINKI_ROUKAKU_COMMIT)) { throw 'RoukakuEngine pin mismatch' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.ATL -property installationPath | Select-Object -First 1)
+          if (-not $vs) { throw 'MSVC x64 + ATL components were not found' }
+          & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          if (-not $env:VCToolsInstallDir) { throw 'x64 Visual Studio developer shell is not active' }
+          $atl = Join-Path $env:VCToolsInstallDir 'atlmfc\lib\x64\atls.lib'
+          if (!(Test-Path -LiteralPath $atl -PathType Leaf)) { throw "Missing selected MSVC x64 ATL library: $atl" }
+          Write-Host "Selected MSVC x64 ATL library: $atl"
+          $probe = Join-Path $env:RUNNER_TEMP 'shinki-atl-link-check'
+          New-Item -ItemType Directory -Path $probe | Out-Null
+          Push-Location $probe
+          try {
+            'int main(void) { return 0; }' | Set-Content -LiteralPath atl_probe.c -Encoding ascii
+            & cl.exe /nologo atl_probe.c /Fe:atl_probe.exe /link atls.lib
+          } finally {
+            Pop-Location
+          }
+          Write-Host 'ATL x64 link preflight passed; probe was not executed.'
+          cmake --version
+          ninja --version
+          nasm -v
+          rustup update stable --no-self-update
+          rustup target add $env:SHINKI_BUILD_TARGET
+          rustc -Vv
+          $testLog = Join-Path $env:RUNNER_TEMP 'stcm2-probe-tests.log'
+          cargo test --locked --release --target $env:SHINKI_BUILD_TARGET -p shinki-emu-probe --lib detection::stcm2::tests 2>&1 | Tee-Object -FilePath $testLog
+          if ($LASTEXITCODE -ne 0) { throw 'STCM2 probe tests failed' }
+          $tested = Get-Content -Raw -LiteralPath $testLog
+          if ($tested -notmatch 'test result:\s+ok\.\s+4 passed;\s+0 failed;\s+0 ignored;') { throw 'Expected exactly four STCM2 probe tests to pass' }
+          $env:SHINKI_EMU_PRODUCT_VERSION = '0.8.2'
+          $env:SHINKI_EMU_PRODUCT_SOURCE_COMMIT = $actual
+          cargo build --locked --release --target $env:SHINKI_BUILD_TARGET -p shinki-emu-manager
+          $exe = "target\$env:SHINKI_BUILD_TARGET\release\shinki-emu-manager.exe"
+          if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Expected Manager binary was not produced: $exe" }
+          $artifact = Join-Path $env:RUNNER_TEMP 'shinki-manager-build'
+          New-Item -ItemType Directory -Path $artifact | Out-Null
+          Copy-Item -LiteralPath $exe -Destination $artifact
+          $nativeRoot = "target\$env:SHINKI_BUILD_TARGET\release\build"
+          $dxc = @(Get-ChildItem -LiteralPath $nativeRoot -Directory -Filter 'shinki-emu-manager-*' | ForEach-Object { Join-Path $_.FullName 'out\dxc' } | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
+          if ($dxc.Count -ne 1) { throw 'Expected one official DXC output directory' }
+          foreach ($file in @('dxcompiler.dll', 'dxil.dll', 'LICENSE-MS.txt', 'LICENSE-LLVM.txt', 'LICENCE-MIT.txt')) {
+            $path = Join-Path $dxc[0] $file
+            if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Official DXC runtime input missing: $file" }
+            Copy-Item -LiteralPath $path -Destination $artifact
+          }
+          $dxcLock = Get-Content -Raw -LiteralPath 'Assets/Effects/dxc.lock.json' | ConvertFrom-Json
+          if ($dxcLock.sha256 -cne 'ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1') { throw 'Unexpected DXC pin' }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+          $dxcompilerHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $artifact 'dxcompiler.dll')).Hash.ToLowerInvariant()
+          $dxilHash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $artifact 'dxil.dll')).Hash.ToLowerInvariant()
+          @("source=$actual", "upstream=$parent", "probe_tests=4/4", "corekit=$env:SHINKI_COREKIT_COMMIT", "roukaku=$env:SHINKI_ROUKAKU_COMMIT", "target=$env:SHINKI_BUILD_TARGET", "sha256=$hash", "dxc_archive=$($dxcLock.sha256)", "dxcompiler_sha256=$dxcompilerHash", "dxil_sha256=$dxilHash") | Set-Content -LiteralPath (Join-Path $artifact 'build-receipt.txt') -Encoding ascii
+          "Manager compiled from $actual; $env:SHINKI_BUILD_TARGET; SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload unsigned compile result
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shinkiemu-manager-win-x64-layout2-stcm2-5a1e1cf
+          path: ${{ runner.temp }}/shinki-manager-build
+          if-no-files-found: error
+          retention-days: 7
