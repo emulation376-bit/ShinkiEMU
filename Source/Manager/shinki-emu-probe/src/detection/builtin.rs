@@ -38,6 +38,7 @@ pub(super) fn recognize<T: DetectionTree>(
     {
         scan.kaleido_pc(root)?;
     }
+    scan.stcm2(root, &directory.files, &directory.children)?;
     scan.musica(root, &directory.files, has_state_directory)?;
     scan.loose_krkr(root, &directory.files)?;
     scan.ons(root, &directory.files)?;
