@@ -8127,6 +8127,7 @@ dependencies = [
  "shinki-emu-manager-core",
  "shinki-emu-manager-ui-slint",
  "shinki-emu-probe",
+ "shinki-emu-render",
  "slint",
  "tempfile",
  "thiserror 2.0.21",

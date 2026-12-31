@@ -90,12 +90,12 @@ pub(crate) fn end_tick(messages: &[InputMessage]) -> Result<u64> {
         .ok_or_else(|| Error::Run("script timeline overflow".into()))?;
     Ok(tick)
 }
-pub(crate) fn matches(frame: &FrameLease, observation: &ObservationPredicate) -> Result<bool> {
+pub(crate) fn matches(timeline: &crate::Timeline<'_>, observation: &ObservationPredicate) -> Result<bool> {
     validate_observation(observation)?;
     match observation {
         ObservationPredicate::Exists { .. } => Ok(true),
         ObservationPredicate::Equals { value_hash, .. } => {
-            Ok(crate::capture::pixel_hash(frame)? == *value_hash)
+            Ok(crate::capture::pixel_hash(&timeline.frame()?)? == *value_hash)
         }
     }
 }
@@ -211,7 +211,7 @@ fn key(name: &str) -> Result<KeyCode> {
         .find(|key| key.physical_name() == name && *key != Unknown)
         .ok_or_else(|| Error::Run(format!("unsupported physical key {name}")))
 }
-pub(crate) fn events(event: &PhysicalInput, frame: &FrameLease) -> Result<Vec<FamilyEvent>> {
+pub(crate) fn events(event: &PhysicalInput, identity: FrameIdentity, info: FrameInfo) -> Result<Vec<FamilyEvent>> {
     Ok(match event {
         PhysicalInput::Resume => vec![FamilyEvent::WindowFocused { focused: true }],
         PhysicalInput::Focus { focused } => vec![FamilyEvent::WindowFocused { focused: *focused }],
@@ -233,9 +233,9 @@ pub(crate) fn events(event: &PhysicalInput, frame: &FrameLease) -> Result<Vec<Fa
         }],
         PhysicalInput::ImeCommit { text } => vec![FamilyEvent::TextInput { text: text.clone() }],
         PhysicalInput::PointerMove { x, y } => vec![FamilyEvent::PointerMove {
-            x: f32::from(*x) * frame.info.width.saturating_sub(1) as f32 / 65535.0,
-            y: f32::from(*y) * frame.info.height.saturating_sub(1) as f32 / 65535.0,
-            displayed: Some(frame.identity),
+            x: f32::from(*x) * info.width.saturating_sub(1) as f32 / 65535.0,
+            y: f32::from(*y) * info.height.saturating_sub(1) as f32 / 65535.0,
+            displayed: Some(identity),
         }],
         PhysicalInput::PointerButton {
             button,
@@ -257,7 +257,7 @@ pub(crate) fn events(event: &PhysicalInput, frame: &FrameLease) -> Result<Vec<Fa
             vec![FamilyEvent::PointerButton {
                 button,
                 state: state(*value, false),
-                displayed: Some(frame.identity),
+                displayed: Some(identity),
             }]
         }
         PhysicalInput::Wheel { delta_x, delta_y } => vec![FamilyEvent::Wheel {
@@ -334,7 +334,8 @@ mod tests {
                     x: coordinate,
                     y: coordinate,
                 },
-                &frame,
+                frame.identity,
+                frame.info,
             )
             .unwrap();
             assert!(matches!(

@@ -35,7 +35,12 @@ use filter::{ActiveFilter, PendingFilter};
 pub use frame::FrameMailbox;
 use frame::{GpuFrame, StageFrame};
 
+#[path = "stage_offscreen.rs"]
+mod headless;
+pub use headless::OffscreenStage;
+
 pub struct ManagerStageRenderer {
+    wait_for_offscreen_output: bool,
     mailbox: FrameMailbox,
     device: Option<wgpu::Device>,
     vulkan_stage_sampling: bool,
@@ -79,6 +84,7 @@ impl ManagerStageRenderer {
     pub fn new(mailbox: FrameMailbox, dxc_path: PathBuf, filter_options: FilterOptions) -> Self {
         Self {
             mailbox,
+            wait_for_offscreen_output: false,
             device: None,
             vulkan_stage_sampling: false,
             input_texture: None,
@@ -308,6 +314,15 @@ impl ManagerStageRenderer {
                 });
             prepare_stage_sampling(&mut encoder, &output);
             context.queue.submit([encoder.finish()]);
+        }
+        if self.wait_for_offscreen_output {
+            // Fence the final offscreen render before the normal Manager receipt.
+            // Waiting on this submission does not wait for later producer frames.
+            let fence = context.queue.submit([]);
+            context.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(fence),
+                timeout: Some(std::time::Duration::from_secs(5)),
+            }).map_err(|e| DrawError::Host(format!("offscreen frame did not complete: {e}")))?;
         }
         self.mailbox.presented(frame.origin(), identity, info).map_err(DrawError::Host)?;
         if let Some((capture, start)) = capture {

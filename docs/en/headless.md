@@ -16,6 +16,27 @@ description: Windowless core acceptance, input replay, baseline comparisons, and
 > [!NOTE]
 > The historical [Manager `0.1.0-beta.8` packages](https://github.com/Project-Shinkirou/ShinkiEMU/releases/tag/manager-v0.1.0-beta.8) did not include the standalone executable. Build the runner from source using the commands below.
 
+## Hardware Scene output (local build)
+
+CPU leases remain the default. Request a hardware offscreen stage with
+`--gpu-scene` on either batch runner, or `"gpu_scene": true` in `game_open`
+on either MCP server. If there is no eligible hardware device, the host logs
+the reason and retains CPU output. A core may also choose CPU transport.
+No window is created; gameplay, audio and input clocks are unchanged.
+
+A rendered Scene, a core-provided native Raster submitted through the service,
+and a CPU lease are counted separately. In MCP the usual PNG is accompanied
+by identity, whether the GPU Scene service was offered, and actual route metadata
+when requested, including the initialization failure reason if unavailable.
+Pointer actions use the last returned screenshot's raster/logical geometry;
+changes require observing again, not suppressing already-pressed button releases.
+A receipt means
+the offscreen target finished on the device, not that a monitor scanned it out.
+Pixels are read back for screenshots, sampled observation and pixel assertions,
+not ordinary polling or input. Use the same core, save, Skip settings and story
+interval to measure pages per wall-clock second; frame count alone does not
+establish a speedup.
+
 ## Play over MCP
 
 Under **Settings → System → MCP server**, choose Codex TOML or JSON and copy the entry into your client configuration. Access defaults to enabled. The client launches the server on demand. Turning access off blocks new Manager game sessions. Active games and standalone Headless continue to work.

@@ -5,6 +5,7 @@ use roukaku_media_core::Viewport2D;
 use shinki_emu_manager_core::FilterSettings;
 
 mod stage_renderer;
+pub use stage_renderer::OffscreenStage;
 pub use stage_renderer::{
     FrameMailbox, ManagerStageRenderer, content_viewport_for_output, dxc_path_for_executable,
 };

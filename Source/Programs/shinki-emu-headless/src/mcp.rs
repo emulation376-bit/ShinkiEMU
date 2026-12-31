@@ -62,6 +62,9 @@ struct Open {
     audio_device: Option<String>,
     /// Manager library ID or exact title. For standalone use an absolute game directory.
     game: String,
+    /// Opt in to the regular Manager GPU Scene service on an offscreen target.
+    #[serde(default)]
+    gpu_scene: bool,
     /// Record physical inputs for CLI replay. game_close returns the JSON script.
     #[serde(default)]
     record: bool,
@@ -250,18 +253,24 @@ fn play(
         }
     }
     let epoch = allocate_session_epoch()?;
+    let (mut stage, unavailable_reason) = offscreen(args.gpu_scene, epoch);
     let window = files::HeadlessWindow::new(epoch);
     let mut session = registry
         .open_selected(
             &chosen,
-            open_request(&window, epoch, path, launch.configuration, null),
+            open_request(&window, epoch, path, launch.configuration, null, stage.as_ref().and_then(OffscreenStage::service)),
         )
         .map_err(err)?;
     let _ = session.capture_audio(0);
-    let mut timeline = Timeline::start(&mut session, 30000)?;
+    let mut timeline = Timeline::start(&mut session, stage.as_mut(), 30000)?;
     let mut log = args.record.then(Vec::new);
     let mut tick = 1;
-    let shown = screen(&timeline)?;
+    let mut observation = LastScreen {
+        frame: timeline.displayed()?,
+        gpu_requested: args.gpu_scene,
+        gpu_unavailable_reason: unavailable_reason.as_deref(),
+    };
+    let shown = screen(&timeline, &observation)?;
     if initial.take().unwrap().send(shown).is_err() {
         return Ok(());
     }
@@ -280,9 +289,11 @@ fn play(
                 let _ = reply.send(result.unwrap_or_else(failure));
             }
             Ok((Op::Act(action), reply)) => {
-                let response = perform(&mut timeline, action, &mut log, &mut tick, &reply)
-                    .unwrap_or_else(failure);
-                let _ = reply.send(response);
+                let result = perform(&mut timeline, action, &mut log, &mut tick, &reply, &observation);
+                let sent_screen = result.is_ok();
+                if reply.send(result.unwrap_or_else(failure)).is_ok() && sent_screen {
+                    observation.frame = timeline.displayed()?;
+                }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => break None,
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -294,6 +305,7 @@ fn play(
     drop(timeline);
     let result = session.close().map_err(Error::from);
     drop(session);
+    drop(stage);
     let shutdown = registry.shutdown().map_err(err);
     if let Some(reply) = closing {
         let response = result.and(shutdown).and_then(|_| match log {
@@ -374,19 +386,77 @@ pub fn serve(
     }
 }
 
-fn screen(t: &Timeline<'_>) -> Result<CallToolResult> {
+// Geometry belongs to the last successfully returned full-size screenshot,
+// not an asynchronously advanced VM/frame or a Watch thumbnail.
+struct LastScreen<'a> {
+    frame: (FrameIdentity, FrameInfo),
+    gpu_requested: bool,
+    gpu_unavailable_reason: Option<&'a str>,
+}
+
+fn check_pointer_geometry(observed: (FrameIdentity, FrameInfo), current: (FrameIdentity, FrameInfo)) -> Result<()> {
+    let (old_id, old) = observed;
+    let (new_id, new) = current;
+    if old_id.session_epoch != new_id.session_epoch
+        || old_id.output_epoch != new_id.output_epoch
+        || (old.width, old.height, old.logical_width, old.logical_height)
+            != (new.width, new.height, new.logical_width, new.logical_height)
+    {
+        return Err(err("display geometry changed; observe again"));
+    }
+    Ok(())
+}
+
+impl LastScreen<'_> {
+    fn metadata(
+        &self,
+        (identity, info): (FrameIdentity, FrameInfo),
+        offered: bool,
+        origin: Option<(u64,u64)>,
+        native_scene: bool,
+        counts: OutputFrames,
+    ) -> Option<serde_json::Value> {
+        if !self.gpu_requested { return None; }
+        let route = match origin {
+            Some(_) if native_scene => "gpu_scene",
+            Some(_) => "native_raster",
+            None => "cpu_lease",
+        };
+        Some(serde_json::json!({
+            "presentation": "offscreen",
+            "gpu_scene_requested": true,
+            "gpu_scene_offered": offered,
+            "gpu_scene_unavailable_reason": self.gpu_unavailable_reason,
+            "route": route, "session_epoch": identity.session_epoch,
+            "output_epoch": identity.output_epoch, "generation": identity.generation,
+            "target": origin.map(|v|v.0), "sequence": origin.map(|v|v.1),
+            "logical_size": [info.logical_width, info.logical_height],
+            "output_size": [info.width, info.height], "observed_frames": counts,
+        }))
+    }
+}
+
+fn screen(t: &Timeline<'_>, observation: &LastScreen<'_>) -> Result<CallToolResult> {
     let f = t.frame()?;
     let mut png = Vec::new();
     image::codecs::png::PngEncoder::new(&mut png).write_image(
-        &capture::canonical(f)?,
+        &capture::canonical(&f)?,
         f.info.width,
         f.info.height,
         image::ExtendedColorType::Rgba8,
     )?;
-    Ok(CallToolResult::success(vec![ContentBlock::image(
-        STANDARD.encode(png),
-        "image/png",
-    )]))
+    let mut blocks = vec![ContentBlock::image(STANDARD.encode(png), "image/png")];
+    let stage = t.stage.as_deref();
+    if let Some(metadata) = observation.metadata(
+        (f.identity, f.info),
+        stage.is_some(),
+        stage.and_then(|s| s.accepted_scene_origin(f.identity)),
+        stage.is_some_and(OffscreenStage::native_scene),
+        t.counts,
+    ) {
+        blocks.push(ContentBlock::text(metadata.to_string()));
+    }
+    Ok(CallToolResult::success(blocks))
 }
 fn push(events: &mut Vec<InputMessage>, tick: u64, event: Input) -> Result<()> {
     let m = InputMessage {
@@ -412,6 +482,7 @@ fn perform(
     log: &mut Option<Vec<InputMessage>>,
     tick: &mut u64,
     reply: &Reply,
+    observation: &LastScreen<'_>,
 ) -> Result<CallToolResult> {
     if a.actions.len() > 64 {
         return Err(err("at most 64 actions"));
@@ -432,7 +503,7 @@ fn perform(
             return Err(err("invalid or duplicate checkpoint"));
         }
     }
-    let displayed = t.frame()?.identity;
+    let (displayed, _) = t.displayed()?;
     for action in a.actions {
         if reply.is_closed() {
             return Err(err("cancelled"));
@@ -448,8 +519,8 @@ fn perform(
                 }
                 Ok(())
             };
-        let info = t.frame()?.info;
-        if t.frame()?.identity.output_epoch != displayed.output_epoch {
+        let (_, info) = t.displayed()?;
+        if t.displayed()?.0.output_epoch != displayed.output_epoch {
             return Err(err("display changed; observe again"));
         }
         let mut send = |t: &mut Timeline<'_>, event: Input, n: u64| -> Result<()> {
@@ -483,6 +554,7 @@ fn perform(
                 None
             }
             Action::Move { x, y } => {
+                check_pointer_geometry(observation.frame, t.displayed()?)?;
                 send(t, pointer(x, y)?, *tick)?;
                 None
             }
@@ -491,11 +563,10 @@ fn perform(
                 None
             }
             Action::Click { x, y, button } => {
+                check_pointer_geometry(observation.frame, t.displayed()?)?;
                 send(t, pointer(x, y)?, *tick)?;
                 wait(t, tick, 3, true)?;
-                if t.frame()?.identity.output_epoch != displayed.output_epoch {
-                    return Err(err("display changed; observe again"));
-                }
+                check_pointer_geometry(observation.frame, t.displayed()?)?;
                 let button = match button.unwrap_or(Mouse::Left) {
                     Mouse::Left => PointerButton::Primary,
                     Mouse::Right => PointerButton::Secondary,
@@ -527,7 +598,7 @@ fn perform(
     if let (Some(events), Some(id)) = (log, a.checkpoint) {
         push(events, *tick, Input::Checkpoint { id })?
     }
-    screen(t)
+    screen(t, observation)
 }
 
 #[cfg(test)]
@@ -549,6 +620,60 @@ mod tests {
                 r#"args = ["mcp"]"#,
             ]
         );
+    }
+
+    fn observed_frame() -> (FrameIdentity, FrameInfo) {
+        (
+            FrameIdentity { session_epoch: 1, output_epoch: 1, generation: 1 },
+            FrameInfo {
+                width: 1280, height: 720, logical_width: 960, logical_height: 540,
+                stride: 5120, rows: FrameRowOrder::TopToBottom,
+                format: FrameFormat::Rgba8Srgb { alpha: FrameAlpha::Opaque },
+            },
+        )
+    }
+
+    #[test]
+    fn gpu_coordinates_reject_changed_geometry_even_in_same_output_epoch() {
+        let observed = observed_frame();
+        let mut current = observed;
+        current.0.generation += 1;
+        assert!(check_pointer_geometry(observed, current).is_ok());
+        current.1.width *= 2;
+        assert!(check_pointer_geometry(observed, current).is_err());
+        current.1 = observed.1;
+        current.1.logical_height += 1;
+        assert!(check_pointer_geometry(observed, current).is_err());
+        current.1 = observed.1;
+        current.0.output_epoch += 1;
+        assert!(check_pointer_geometry(observed, current).is_err());
+        current.0 = observed.0;
+        current.0.session_epoch += 1;
+        assert!(check_pointer_geometry(observed, current).is_err());
+    }
+
+    #[test]
+    fn explicit_gpu_request_reports_unavailable_service_and_actual_fallback_route() {
+        let frame = observed_frame();
+        let mut screen = LastScreen {
+            frame, gpu_requested: false, gpu_unavailable_reason: None
+        };
+        let counts = OutputFrames::default();
+        assert!(screen.metadata(frame,false,None,false,counts).is_none());
+        screen.gpu_requested = true;
+        screen.gpu_unavailable_reason = Some("no adapter");
+        let data = screen.metadata(frame,false,None,false,counts).unwrap();
+        assert_eq!(data["gpu_scene_requested"], true);
+        assert_eq!(data["gpu_scene_offered"], false);
+        assert_eq!(data["gpu_scene_unavailable_reason"], "no adapter");
+        assert_eq!(data["route"], "cpu_lease");
+        screen.gpu_unavailable_reason = None;
+        let data = screen.metadata(frame,true,Some((3,9)),false,counts).unwrap();
+        assert_eq!(data["route"], "native_raster");
+        let data = screen.metadata(frame,true,Some((3,9)),true,counts).unwrap();
+        assert_eq!(data["route"], "gpu_scene");
+        assert_eq!(data["target"], 3);
+        assert_eq!(data["sequence"], 9);
     }
 
     #[test]

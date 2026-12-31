@@ -11,6 +11,7 @@ use clap::Args;
 use roukaku_headless_protocol::TICK_DURATION_NS;
 use serde::Serialize;
 use shinki_emu_abi as abi;
+use shinki_emu_render::OffscreenStage;
 use shinki_emu_core_host::{
     LoadedFamilyPlugin, NativeOpenRequest, NativeSession, no_host_services,
 };
@@ -62,6 +63,9 @@ pub struct Arguments {
     pub duration_ms: Option<u64>,
     #[arg(long)]
     pub output: PathBuf,
+    /// Offer the regular Manager GPU Scene service on a hardware offscreen target.
+    #[arg(long)]
+    pub gpu_scene: bool,
     /// Exercise a core's optional render FPS limit without a display clock.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=240))]
     pub core_fps_limit: Option<u32>,
@@ -112,9 +116,35 @@ pub struct RunReport {
     pub audio_device: String,
     pub presented_samples: u64,
     pub acquired_frames: u64,
+    /// Distinct observed outputs, not VM ticks or physical presentations.
+    pub output_frames: OutputFrames,
+    pub gpu_scene_requested: bool,
+    pub gpu_scene_offered: bool,
+    pub gpu_scene_unavailable_reason: Option<String>,
     pub consumed_input_messages: usize,
     pub final_pixel_hash: String,
     pub captures: Vec<capture::Capture>,
+}
+
+#[derive(Clone, Copy, Default, Debug, Serialize)]
+pub struct OutputFrames {
+    pub cpu_lease: u64,
+    pub native_raster: u64,
+    pub gpu_scene: u64,
+}
+
+// Keep this owner alive until AFTER NativeSession is closed, including early returns.
+fn offscreen(requested: bool, epoch: u64) -> (Option<OffscreenStage>, Option<String>) {
+    if !requested {
+        return (None, None);
+    }
+    match OffscreenStage::new(epoch) {
+        Ok(stage) => (Some(stage), None),
+        Err(reason) => {
+            eprintln!("Headless GPU unavailable; retaining CPU transport: {reason}");
+            (None, Some(reason))
+        }
+    }
 }
 
 pub use run_cli as run_manager_cli;
@@ -344,6 +374,7 @@ fn run(arguments: Arguments) -> Result<RunReport> {
         ));
     }
     let epoch = allocate_session_epoch()?;
+    let (mut stage, unavailable_reason) = offscreen(arguments.gpu_scene, epoch);
     let mut window = files::HeadlessWindow::new(epoch);
     window.ack_single_button_modals = arguments.ack_single_button_modals;
     let mut session = plugin.open(open_request(
@@ -352,6 +383,7 @@ fn run(arguments: Arguments) -> Result<RunReport> {
         game_path,
         configuration,
         arguments.audio_device.is_some(),
+        stage.as_ref().and_then(OffscreenStage::service),
     ))?;
     let result = (|| {
         if let Some(fps) = arguments.core_fps_limit {
@@ -363,10 +395,11 @@ fn run(arguments: Arguments) -> Result<RunReport> {
         if let Some((width, height)) = arguments.core_render_extent {
             session.request_render_extent(width, height)?;
         }
-        execute(&mut session, &arguments, ticks, &captures, &messages)
+        execute(&mut session, stage.as_mut(), unavailable_reason, &arguments, ticks, &captures, &messages)
     })();
     let closed = session.close();
     drop(session);
+    drop(stage); // Release retained frames/assets before shutting down module resources.
     let shutdown = plugin.shutdown();
     let report = result?;
     closed?;
@@ -387,6 +420,7 @@ fn open_request(
     game_path: String,
     configuration: Vec<ConfigEntry>,
     null_audio: bool,
+    gpu_scene: Option<GpuServices>,
 ) -> NativeOpenRequest {
     let cancellation = NativeCancellation::new(epoch);
     let mut host = no_host_services(&cancellation);
@@ -408,7 +442,7 @@ fn open_request(
         text_async: None,
         caption: None,
         view: None,
-        gpu_scene: None,
+        gpu_scene,
         cancellation,
         render_extent: None,
     }
@@ -457,22 +491,29 @@ struct Timeline<'a> {
     session: &'a mut NativeSession,
     due: Instant,
     latest: Option<FrameLease>,
+    displayed: Option<(FrameIdentity, FrameInfo)>,
+    stage: Option<&'a mut OffscreenStage>,
+    counts: OutputFrames,
     acquired: u64,
 }
 impl<'a> Timeline<'a> {
-    fn start(session: &'a mut NativeSession, timeout: u64) -> Result<Self> {
+    fn start(session: &'a mut NativeSession, stage: Option<&'a mut OffscreenStage>, timeout: u64) -> Result<Self> {
+        if let Some(s) = &stage { s.commit_open().map_err(Error::Run)?; }
         let mut timeline = Timeline {
             session,
             due: Instant::now(),
             latest: None,
+            displayed: None,
+            stage,
+            counts: OutputFrames::default(),
             acquired: 0,
         };
         let startup = Instant::now();
-        while timeline.latest.is_none() {
+        while timeline.displayed.is_none() {
             timeline.poll()?;
             if startup.elapsed() >= Duration::from_millis(timeout) {
                 return Err(Error::Run(
-                    "timed out waiting for the first completed CPU frame".into(),
+                    "timed out waiting for the first completed output frame".into(),
                 ));
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -481,9 +522,9 @@ impl<'a> Timeline<'a> {
         Ok(timeline)
     }
     fn send(&mut self, event: &roukaku_headless_protocol::PhysicalInput) -> Result<()> {
-        let frame = self.frame()?;
-        let events = script::events(event, frame)?;
-        self.session.input(&events, Some(frame.identity))?;
+        let (identity, info) = self.displayed()?;
+        let events = script::events(event, identity, info)?;
+        self.session.input(&events, Some(identity))?;
         Ok(())
     }
     fn poll(&mut self) -> Result<()> {
@@ -495,19 +536,38 @@ impl<'a> Timeline<'a> {
                 String::from_utf8_lossy(&state.error.message[..state.error.message_len as usize])
             )));
         }
-        if let FramePoll::Ready(frame) = self
-            .session
-            .acquire_frame(self.latest.as_ref().map(|frame| frame.identity))?
+        if let Some(stage) = self.stage.as_mut()
+            && stage.has_scene_output().map_err(Error::Run)?
         {
+            if let Some((identity, info)) = stage.poll().map_err(Error::Run)?
+                && self.displayed.map(|f| f.0) != Some(identity)
+            {
+                self.latest = None;
+                self.displayed = Some((identity, info));
+                self.acquired += 1;
+                if stage.native_scene() { self.counts.gpu_scene += 1; }
+                else { self.counts.native_raster += 1; }
+            }
+            return Ok(());
+        }
+        if let FramePoll::Ready(frame) = self.session.acquire_frame(self.latest.as_ref().map(|f| f.identity))? {
+            if let Some(stage) = &self.stage { stage.publish_cpu_lease(frame.clone()).map_err(Error::Run)?; }
+            self.displayed = Some((frame.identity, frame.info));
+            self.counts.cpu_lease += 1;
             self.latest = Some(frame);
             self.acquired += 1;
         }
         Ok(())
     }
-    fn frame(&self) -> Result<&FrameLease> {
-        self.latest
-            .as_ref()
-            .ok_or_else(|| Error::Run("core produced no frame".into()))
+    fn displayed(&self) -> Result<(FrameIdentity, FrameInfo)> {
+        self.displayed.ok_or_else(|| Error::Run("core produced no displayed frame".into()))
+    }
+
+    fn frame(&self) -> Result<FrameLease> {
+        if let Some(frame) = &self.latest { return Ok(frame.clone()); }
+        let (identity, _) = self.displayed()?;
+        self.stage.as_ref().ok_or_else(|| Error::Run("no output texture".into()))?
+            .capture(identity).map_err(Error::Run)
     }
     fn advance(&mut self) -> Result<()> {
         while Instant::now() < self.due {
@@ -526,12 +586,14 @@ impl<'a> Timeline<'a> {
 
 fn execute(
     session: &mut NativeSession,
+    stage: Option<&mut OffscreenStage>,
+    unavailable_reason: Option<String>,
     args: &Arguments,
     ticks: u64,
     captures: &std::collections::BTreeSet<u64>,
     messages: &[roukaku_headless_protocol::InputMessage],
 ) -> Result<RunReport> {
-    let mut timeline = Timeline::start(session, args.startup_timeout_ms)?;
+    let mut timeline = Timeline::start(session, stage, args.startup_timeout_ms)?;
     let mut report = RunReport {
         schema: "shinki.emu.headless_run.v1",
         core: args.core.clone(),
@@ -540,6 +602,10 @@ fn execute(
         audio_device: args.audio_device.clone().unwrap_or_else(|| "native".into()),
         presented_samples: ticks,
         acquired_frames: 0,
+        output_frames: OutputFrames::default(),
+        gpu_scene_requested: args.gpu_scene,
+        gpu_scene_offered: timeline.stage.is_some(),
+        gpu_scene_unavailable_reason: unavailable_reason,
         consumed_input_messages: 0,
         final_pixel_hash: String::new(),
         captures: vec![],
@@ -557,7 +623,7 @@ fn execute(
                 roukaku_headless_protocol::PhysicalInput::Checkpoint { id } => {
                     report
                         .captures
-                        .push(capture::save(timeline.frame()?, id, tick, args)?);
+                        .push(capture::save(&timeline.frame()?, id, tick, args)?);
                 }
                 roukaku_headless_protocol::PhysicalInput::Await {
                     observation,
@@ -565,7 +631,7 @@ fn execute(
                     ..
                 } => {
                     // Await consumes host samples but leaves capture-frame scheduling intact.
-                    if !script::matches(timeline.frame()?, observation)? {
+                    if !script::matches(&timeline, observation)? {
                         let deadline = messages[index].tick + u64::from(*timeout_ticks);
                         if tick >= deadline {
                             return Err(Error::Assertion(format!(
@@ -583,7 +649,7 @@ fn execute(
         }
         if captures.contains(&tick) {
             report.captures.push(capture::save(
-                timeline.frame()?,
+                &timeline.frame()?,
                 &format!("frame-{tick:06}"),
                 tick,
                 args,
@@ -597,8 +663,9 @@ fn execute(
         ));
     }
     report.acquired_frames = timeline.acquired;
+    report.output_frames = timeline.counts;
     report.consumed_input_messages = index;
-    report.final_pixel_hash = capture::pixel_hash(timeline.frame()?)?;
+    report.final_pixel_hash = capture::pixel_hash(&timeline.frame()?)?;
     if let Some(expected) = &args.baseline_hash
         && *expected != report.final_pixel_hash
     {

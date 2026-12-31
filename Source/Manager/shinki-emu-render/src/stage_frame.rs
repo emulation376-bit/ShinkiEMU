@@ -417,6 +417,10 @@ impl FrameMailbox {
         }
         Ok(())
     }
+    pub(super) fn accepted_scene_origin(&self, id: FrameIdentity) -> Option<(u64, u64)> {
+        self.inner.feedback(id.session_epoch, Some(id.into())).ok().map(|p| (p.target, p.sequence))
+    }
+
     pub fn displayed_identity(&self) -> Result<Option<FrameIdentity>, String> {
         self.inner.state
             .lock()
