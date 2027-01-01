@@ -43,16 +43,33 @@ impl OffscreenTiming {
     }
 }
 
+fn offscreen_adapter() -> Result<wgpu::Adapter, String> {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .map_err(|e| format!("no offscreen adapter: {e}"))
+}
+
+fn offscreen_required_limits(adapter_limits: wgpu::Limits) -> wgpu::Limits {
+    // Match the selected adapter's texture resolution as in the native window.
+    // Keep the ordinary device's other resource and compute requirements.
+    wgpu::Limits::default().using_resolution(adapter_limits)
+}
+
 impl OffscreenStage {
     pub fn new(epoch: u64) -> Result<Self, String> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
+        Self::with_adapter(epoch, &offscreen_adapter()?)
+    }
+
+    fn with_adapter(epoch: u64, adapter: &wgpu::Adapter) -> Result<Self, String> {
+        let descriptor = wgpu::DeviceDescriptor {
+            required_limits: offscreen_required_limits(adapter.limits()),
             ..Default::default()
-        }))
-        .map_err(|e| format!("no offscreen adapter: {e}"))?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&descriptor))
             .map_err(|e| format!("offscreen device unavailable: {e}"))?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let mailbox = FrameMailbox::new();
@@ -181,6 +198,115 @@ mod tests {
     use super::*;
     use roukaku_platform::SceneFrame;
     use shinki_emu_abi as abi;
+
+    #[test]
+    fn offscreen_limits_vary_only_with_adapter_texture_resolution() {
+        let baseline = wgpu::Limits::default();
+        for (one, two, three) in [(16384, 32768, 4096), (4096, 4096, 1024)] {
+            let adapter = wgpu::Limits {
+                max_texture_dimension_1d: one,
+                max_texture_dimension_2d: two,
+                max_texture_dimension_3d: three,
+                max_bind_groups: baseline.max_bind_groups + 1,
+                max_buffer_size: baseline.max_buffer_size * 2,
+                ..baseline.clone()
+            };
+            let expected = wgpu::Limits {
+                max_texture_dimension_1d: one,
+                max_texture_dimension_2d: two,
+                max_texture_dimension_3d: three,
+                ..baseline.clone()
+            };
+            assert_eq!(offscreen_required_limits(adapter.clone()), expected);
+            assert!(expected.check_limits(&adapter));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native GPU supporting a 2D texture wider than the default device limit"]
+    fn offscreen_captures_texture_wider_than_default_device_limit() {
+        use roukaku_media_core::{BlendMode, RectI, SceneCommand, TextureFilter2D, TextureFrame};
+
+        let adapter = offscreen_adapter().unwrap();
+        let adapter_limits = adapter.limits();
+        let width = wgpu::Limits::default().max_texture_dimension_2d + 1;
+        // The test is explicitly hardware-gated. If invoked on an incapable
+        // adapter, report the unmet prerequisite instead of a successful draw.
+        assert!(
+            adapter_limits.max_texture_dimension_2d >= width,
+            "hardware prerequisite not met: adapter cannot create a {width}-wide texture"
+        );
+        let epoch = 18;
+        let mut stage = OffscreenStage::with_adapter(epoch, &adapter).unwrap();
+        assert_eq!(
+            stage.device.limits().max_texture_dimension_2d,
+            adapter_limits.max_texture_dimension_2d
+        );
+
+        let tables = stage.service().unwrap();
+        let feedback = tables.feedback.unwrap();
+        let services = [
+            abi::ServiceEntry::new(abi::GPU_SCENE_SERVICE, 1, &tables.scene),
+            abi::ServiceEntry::new(abi::GPU_PRESENTATION_SERVICE, 1, &feedback),
+            abi::ServiceEntry::new(
+                abi::GPU_SPRITE_SAMPLING_SERVICE,
+                1,
+                &abi::GPU_SPRITE_SAMPLING_MARKER,
+            ),
+        ];
+        let mut request: abi::OpenRequest = unsafe { std::mem::zeroed() };
+        request.header = abi::Header::of::<abi::OpenRequest>();
+        request.session_epoch = epoch;
+        request.services = services.as_ptr();
+        request.service_count = services.len();
+        let host = unsafe { shinki_emu_sdk::gpu_scene::GpuSceneHost::from_request(&request) }
+            .unwrap()
+            .unwrap();
+        let mut client = host.create().unwrap().unwrap();
+        stage.commit_open().unwrap();
+
+        // Only the final texel is green; a cropped or default-limit texture
+        // cannot produce the expected result through the true GPU scene path.
+        let mut rgba = [255, 0, 0, 255].repeat(width as usize);
+        rgba[(width as usize - 1) * 4..].copy_from_slice(&[0, 255, 0, 255]);
+        let logical = abi::Extent {
+            width: 4,
+            height: 2,
+        };
+        let frame = SceneFrame {
+            sequence: 1,
+            width: logical.width,
+            height: logical.height,
+            clear_rgba: [0, 0, 0, 255],
+            commands: vec![
+                SceneCommand::UploadTexture {
+                    resource_id: "wide".into(),
+                    frame: TextureFrame::from_vec(width, 1, rgba).unwrap(),
+                },
+                SceneCommand::SampledSprite {
+                    id: "edge".into(),
+                    texture_id: "wide".into(),
+                    source: Some(RectI::new((width - 1) as i32, 0, 1, 1)),
+                    destination: RectI::new(0, 0, logical.width, logical.height),
+                    opacity: 1.,
+                    blend: BlendMode::Opaque,
+                    texture_filter: TextureFilter2D::Nearest,
+                    clamp_to_source: true,
+                },
+            ],
+            semantics: None,
+        };
+        client.submit(&frame, logical).unwrap();
+        let (identity, _) = stage.poll().unwrap().unwrap();
+        assert_eq!(
+            stage.accepted_scene_origin(identity),
+            Some((client.target_id(), 1))
+        );
+        assert_eq!(
+            stage.capture(identity).unwrap().pixels().unwrap(),
+            [0, 255, 0, 255].repeat(8)
+        );
+    }
 
     #[test]
     #[ignore = "requires a native hardware GPU; no game files"]
