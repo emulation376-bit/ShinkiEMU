@@ -1,0 +1,87 @@
+name: MCP expected-frame tests (fork CI)
+
+on:
+  push:
+    branches:
+      - dot/mcp-expected-frame-public-ci-20270101
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  test:
+    if: ${{ !github.event.deleted && github.repository == 'emulation376-bit/ShinkiEMU' && github.ref == 'refs/heads/dot/mcp-expected-frame-public-ci-20270101' }}
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          lfs: true
+          persist-credentials: false
+      - name: Verify exact reviewed payload
+        shell: pwsh
+        run: |
+          $expected = '0bbb7f203b2d3ce4eaaa4f33714a14a8e2adaf32'
+          $expectedTree = '30f38802a4ad9d279409c86dbea969f8793cd4f1'
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:GITHUB_SHA) {
+            throw 'Checkout does not match workflow commit'
+          }
+          $parent = git rev-parse 'HEAD^'
+          if ($LASTEXITCODE -ne 0 -or $parent -ne $expected) {
+            throw 'Unexpected source parent'
+          }
+          $tree = git rev-parse "${expected}^{tree}"
+          if ($LASTEXITCODE -ne 0 -or $tree -ne $expectedTree) {
+            throw 'Unexpected reviewed source tree'
+          }
+          $clean = @(git status --porcelain --untracked-files=all)
+          if ($LASTEXITCODE -ne 0 -or $clean.Count -ne 0) {
+            throw 'Checkout is not clean'
+          }
+          $changed = @(git diff --name-only $expected HEAD)
+          if ($LASTEXITCODE -ne 0 -or $changed.Count -ne 1 -or $changed[0] -ne '.github/workflows/mcp-expected-frame-ci.yml') {
+            throw 'CI commit changes more than its workflow'
+          }
+      - name: Use stable toolchain
+        run: |
+          rustup update stable --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw 'Toolchain update failed' }
+          rustup show
+      - name: Discover and run exact expected-frame and legacy tests
+        shell: pwsh
+        run: |
+          $required = @(
+            'mcp::tests::expected_frame_is_optional_and_matches_exact_screenshot_identity',
+            'mcp::tests::expected_frame_partial_dispatch_and_cleanup_are_not_consumption',
+            'mcp::tests::expected_frame_host_dispatch_and_cleanup_errors_are_explicit',
+            'mcp::tests::expected_frame_generated_pair_non_ok_is_not_a_rollback',
+            'mcp::tests::expected_frame_pair_step_preserves_legacy_dispatch_and_cleanup_receipts',
+            'mcp::tests::expected_frame_does_not_cancel_caller_held_service_state',
+            'mcp::tests::gpu_coordinates_reject_changed_geometry_even_in_same_output_epoch',
+            'mcp::tests::coordinates_reach_both_edges_and_reject_outside'
+          )
+          $listed = @(cargo test --locked -p shinki-emu-headless --lib -- --list --color never)
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Test discovery failed'
+          }
+          $listed | Write-Output
+          foreach ($test in $required) {
+            if ($listed -notcontains "${test}: test") {
+              throw "Expected test was not discovered: $test"
+            }
+            $result = @(cargo test --locked -p shinki-emu-headless --lib $test -- --exact --color never)
+            if ($LASTEXITCODE -ne 0) {
+              throw "Test failed: $test"
+            }
+            $result | Write-Output
+            if ($result -notcontains "running 1 test" -or $result -notcontains "test $test ... ok") {
+              throw "Expected nonignored exact test did not execute successfully: $test"
+            }
+          }
