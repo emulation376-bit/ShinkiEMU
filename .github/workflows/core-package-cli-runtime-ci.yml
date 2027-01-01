@@ -1,0 +1,523 @@
+name: Fork Manager Core Package CLI Windows x64 runtime
+on:
+  push:
+    branches:
+      - dot/core-package-cli-runtime-20270101-final
+    paths:
+      - .github/workflows/core-package-cli-runtime-ci.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-manager-core-package-cli-runtime-winx64-final
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository == 'emulation376-bit/ShinkiEMU' && github.ref == 'refs/heads/dot/core-package-cli-runtime-20270101-final' && !github.event.deleted
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      CARGO_INCREMENTAL: '0'
+      SHINKI_SOURCE_COMMIT: '8ffef33878a5254b7f768201da1292cd652b2aab'
+      SHINKI_SOURCE_PARENT: '2df4509ff60808f370cb788d962553866bc8d129'
+      SHINKI_SOURCE_TREE: 'f08afbe9e9a9efce3c3c839b4f0e06a2a7aa319d'
+      SHINKI_CLI_SOURCE_COMMIT: '8ffef33878a5254b7f768201da1292cd652b2aab'
+      SHINKI_UPSTREAM_COMMIT: '2df4509ff60808f370cb788d962553866bc8d129'
+      SHINKI_COREKIT_COMMIT: 'df6b96652c9a7f23f2545df878a3d6420396ad05'
+      SHINKI_ROUKAKU_COMMIT: '0ab1e4b5dbee880bc13bc37de6c20844b2688534'
+      SHINKI_BUILD_TARGET: 'x86_64-pc-windows-msvc'
+      SHINKI_RUST_TOOLCHAIN: '1.101.0-x86_64-pc-windows-msvc'
+    steps:
+      - name: Check out the workflow commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          lfs: true
+          persist-credentials: false
+      - name: Verify workflow-only child and select the reviewed source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Wrong workflow checkout' }
+          $parents = ((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
+          if ($parents.Count -ne 2 -or $parents[1] -cne $env:SHINKI_SOURCE_COMMIT) { throw 'Wrong single source parent' }
+          $changed = @(git diff --name-only $env:SHINKI_SOURCE_COMMIT HEAD)
+          if ($changed.Count -ne 1 -or $changed[0] -cne '.github/workflows/core-package-cli-runtime-ci.yml') { throw 'Unexpected workflow payload' }
+          if (@(git status --porcelain --untracked-files=all).Count -ne 0) { throw 'Dirty checkout' }
+          git checkout --detach $env:SHINKI_SOURCE_COMMIT
+          if ((git rev-parse 'HEAD^{tree}').Trim() -cne $env:SHINKI_SOURCE_TREE -or @(git status --porcelain --untracked-files=all).Count -ne 0) { throw 'Wrong or dirty reviewed source' }
+          git lfs fsck --objects HEAD
+      - name: Preflight pinned official DXC runtime and licenses
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $dxcLock = Get-Content -Raw -LiteralPath 'Assets/Effects/dxc.lock.json' | ConvertFrom-Json
+          if ($dxcLock.name -cne 'DirectXShaderCompiler' -or $dxcLock.version -cne '1.9.2609' -or
+              $dxcLock.asset -cne 'dxc_2026_09_29.zip' -or
+              $dxcLock.url -cne 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/dxc_2026_09_29.zip' -or
+              $dxcLock.sha256 -cne 'ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1' -or
+              $dxcLock.library -cne 'bin\x64\dxcompiler.dll' -or $dxcLock.validator -cne 'bin\x64\dxil.dll') { throw 'Unexpected official DXC lock' }
+          # .cargo/config.toml selects the workspace .work directory; pinned CoreKit
+          # inputs::download_checked uses downloads/<digest>/<asset> and rechecks SHA-256.
+          $workRoot = Join-Path $env:GITHUB_WORKSPACE '.work'
+          $download = Join-Path $workRoot "downloads/$($dxcLock.sha256)"
+          New-Item -ItemType Directory -Force -Path $download | Out-Null
+          $zip = Join-Path $download $dxcLock.asset
+          if (!(Test-Path -LiteralPath $zip -PathType Leaf)) {
+            Invoke-WebRequest -Uri $dxcLock.url -UserAgent 'Project-Shinkirou-build' -OutFile $zip
+          }
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -cne $dxcLock.sha256) { throw 'DXC archive digest mismatch' }
+          $runtime = Join-Path $env:RUNNER_TEMP 'shinki-dxc-verified'
+          New-Item -ItemType Directory -Path $runtime | Out-Null
+          $members = @(
+            @{ entry = $dxcLock.library; name = 'dxcompiler.dll'; hash = '0689e2fee0a1c9df8662a59680469f24e2a3ad7ce6bbbcc9284f7a83172bfc59' },
+            @{ entry = $dxcLock.validator; name = 'dxil.dll'; hash = '64be2368211d257a038a7d4ea6bb3e24c878eb8d588c7b8414fccf759b69c2ac' },
+            @{ entry = 'LICENSE-MS.txt'; name = 'LICENSE-MS.txt'; hash = '734f72f239fe7b07b4c7203f294c1a7ce27095687278bab7e56d630d7c672963' },
+            @{ entry = 'LICENSE-LLVM.txt'; name = 'LICENSE-LLVM.txt'; hash = '729615317e28dd03907e46f0fc3b5e88f7853cee61d1a1471d2749335516b46f' },
+            @{ entry = 'LICENCE-MIT.txt'; name = 'LICENCE-MIT.txt'; hash = '903df5512f7d02609fed0c780a9b704f5a3eeb6e4d84ebe42a29845c81899a3c' }
+          )
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            foreach ($member in $members) {
+              # CoreKit uses raw ZIP entry names, including literal backslashes.
+              $entries = @($archive.Entries | Where-Object FullName -CEQ $member.entry)
+              if ($entries.Count -ne 1) { throw "Missing or duplicate DXC entry: $($member.entry)" }
+              $entry = $entries[0]
+              if ($entry.Length -le 0 -or (($entry.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000 -or ($entry.ExternalAttributes -band 0x10)) { throw "Invalid DXC entry: $($member.entry)" }
+              $destination = Join-Path $runtime $member.name
+              [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination, $false)
+              if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant() -cne $member.hash) { throw "DXC file digest mismatch: $($member.name)" }
+            }
+          } finally {
+            $archive.Dispose()
+          }
+          "SHINKI_EMU_WORK_ROOT=$workRoot" >> $env:GITHUB_ENV
+          "DXC archive and all five official runtime/license members verified before compilation: $($dxcLock.sha256)" >> $env:GITHUB_STEP_SUMMARY
+      - name: NASM
+        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1
+        with:
+          version: '3.02'
+      - name: Verify source, smoke-link ATL, and compile Manager
+        id: compile
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $actual = (git rev-parse HEAD).Trim()
+          if ($actual -cne $env:SHINKI_SOURCE_COMMIT) { throw "Wrong source commit: $actual" }
+          if ((git rev-parse 'HEAD^{tree}').Trim() -cne $env:SHINKI_SOURCE_TREE) { throw 'Wrong reviewed production tree' }
+          $parent = (git rev-parse 'HEAD^').Trim()
+          if ($parent -cne $env:SHINKI_SOURCE_PARENT) { throw "Wrong reviewed source parent: $parent" }
+          git merge-base --is-ancestor $env:SHINKI_UPSTREAM_COMMIT HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Reviewed source is not based on the declared upstream commit' }
+          $workspaceManifest = Get-Content -Raw -LiteralPath 'Cargo.toml'
+          $lockfile = Get-Content -Raw -LiteralPath 'Cargo.lock'
+          $lockHash = (Get-FileHash -LiteralPath 'Cargo.lock' -Algorithm SHA256).Hash.ToLowerInvariant()
+          $lockBlob = (git rev-parse 'HEAD:Cargo.lock').Trim()
+          if ($lockBlob -cne 'ab379ea0bc383b11c3666fdb2497cb06df0d4fa7' -or (git hash-object --path=Cargo.lock Cargo.lock).Trim() -cne $lockBlob) { throw 'Frozen Cargo.lock blob mismatch' }
+          if (!$workspaceManifest.Contains($env:SHINKI_COREKIT_COMMIT) -or !$lockfile.Contains($env:SHINKI_COREKIT_COMMIT)) { throw 'CoreKit pin mismatch' }
+          if (!$workspaceManifest.Contains($env:SHINKI_ROUKAKU_COMMIT) -or !$lockfile.Contains($env:SHINKI_ROUKAKU_COMMIT)) { throw 'RoukakuEngine pin mismatch' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.ATL -property installationPath | Select-Object -First 1)
+          if (-not $vs) { throw 'MSVC x64 + ATL components were not found' }
+          & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          if (-not $env:VCToolsInstallDir) { throw 'x64 Visual Studio developer shell is not active' }
+          $atl = Join-Path $env:VCToolsInstallDir 'atlmfc\lib\x64\atls.lib'
+          if (!(Test-Path -LiteralPath $atl -PathType Leaf)) { throw "Missing selected MSVC x64 ATL library: $atl" }
+          Write-Host "Selected MSVC x64 ATL library: $atl"
+          $probe = Join-Path $env:RUNNER_TEMP 'shinki-atl-link-check'
+          New-Item -ItemType Directory -Path $probe | Out-Null
+          Push-Location $probe
+          try {
+            'int main(void) { return 0; }' | Set-Content -LiteralPath atl_probe.c -Encoding ascii
+            & cl.exe /nologo atl_probe.c /Fe:atl_probe.exe /link atls.lib
+          } finally {
+            Pop-Location
+          }
+          Write-Host 'ATL x64 link preflight passed; probe was not executed.'
+          cmake --version
+          ninja --version
+          nasm -v
+          rustup toolchain install $env:SHINKI_RUST_TOOLCHAIN --profile minimal --no-self-update
+          rustup target add --toolchain $env:SHINKI_RUST_TOOLCHAIN $env:SHINKI_BUILD_TARGET
+          $env:RUSTUP_TOOLCHAIN = $env:SHINKI_RUST_TOOLCHAIN
+          "RUSTUP_TOOLCHAIN=$env:RUSTUP_TOOLCHAIN" >> $env:GITHUB_ENV
+          $rustc = @(& rustc -Vv)
+          # Exact rustc used by the previously validated Core Package CLI runtime.
+          if ('release: 1.101.0' -cnotin $rustc -or 'commit-hash: 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25' -cnotin $rustc -or 'host: x86_64-pc-windows-msvc' -cnotin $rustc) { throw 'Wrong Rust toolchain' }
+          $rustc | Write-Host
+          $env:SHINKI_EMU_PRODUCT_VERSION = "1.0.0-test.$($actual.Substring(0,8))"
+          $env:SHINKI_EMU_PRODUCT_SOURCE_COMMIT = $actual
+          # Compile only the three scoped release harnesses in the same target
+          # directory/environment. Cargo may feature-unify dev dependencies
+          # when building a harness. Build the production binary LAST, then
+          # run the pinned harness executables directly (no ensuing Cargo test
+          # command may replace the production EXE).
+          $harnesses = @(
+            @{ package = 'shinki-emu-manager'; target = 'core_package_cli'; kind = 'test'; selector = @('--test','core_package_cli'); tests = @(
+                'exact_preview_stage_activation_and_replacement',
+                'malformed_package_and_cross_process_shared_runtime_lease_fail_closed') },
+            @{ package = 'shinki-emu-manager'; target = 'shinki-emu-manager'; kind = 'bin'; selector = @('--bin','shinki-emu-manager'); tests = @(
+                'manager_app::library_lease::tests::lease_blocks_second_owner_and_survives_release_without_deletion',
+                'manager_app::library_lease::tests::windows_live_lock_cannot_be_unlinked_or_renamed') },
+            @{ package = 'shinki-emu-core-distribution'; target = 'shinki_emu_core_distribution'; kind = 'lib'; selector = @('--lib'); tests = @(
+                'core_download::lease_shutdown_tests::shutdown_waits_for_synchronous_package_publisher') }
+          )
+          # Cargo can return extended-length Windows paths and need not place
+          # artifacts under a literal workspace/target. Anchor both the real
+          # production EXE and each exact test harness to its target_directory.
+          function Normalize-CargoPath([string]$path) {
+            if ([string]::IsNullOrWhiteSpace($path)) { throw 'Empty Cargo path' }
+            $path = $path.Replace('/', '\')
+            if ($path.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+              $path = '\\' + $path.Substring(8)
+            } elseif ($path.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) {
+              $path = $path.Substring(4)
+              if ($path -cnotmatch '^[A-Za-z]:\\') { throw 'Unsupported extended Cargo path' }
+            }
+            if ($path.StartsWith('\\.\', [StringComparison]::OrdinalIgnoreCase) -or
+                ![IO.Path]::IsPathFullyQualified($path)) { throw 'Cargo path is not an ordinary absolute path' }
+            [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($path))
+          }
+          function Get-ExistingCargoPath([string]$path, [switch]$Directory) {
+            $normalized = Normalize-CargoPath $path
+            $resolved = @(Resolve-Path -LiteralPath $normalized -ErrorAction Stop)
+            if ($resolved.Count -ne 1 -or $resolved[0].Provider.Name -cne 'FileSystem') { throw 'Cargo artifact did not resolve to one filesystem object' }
+            $item = Get-Item -LiteralPath $resolved[0].ProviderPath -Force -ErrorAction Stop
+            if ($item.PSIsContainer -ne $Directory.IsPresent -or
+                ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Unexpected Cargo artifact object type' }
+            Normalize-CargoPath $item.FullName
+          }
+          # Cargo 1.100+ can place test executables in per-package hashed
+          # build_directory outputs rather than the legacy deps directory.
+          # Accept only those two concrete layouts for the selected exact
+          # package/target, not arbitrary descendants or a glob search.
+          function Get-ScopedCargoHarness([string]$path, [string]$package, [string]$target, [string]$buildRelease) {
+            $root = Get-ExistingCargoPath $buildRelease -Directory
+            $file = Get-ExistingCargoPath $path
+            $relative = [IO.Path]::GetRelativePath($root, $file)
+            $parts = @($relative -split '\\')
+            $stem = $target.Replace('-', '_')
+            $legacyName = '^' + [regex]::Escape($stem) + '-[0-9a-f]{16}\.exe$'
+            $legacy = $parts.Count -eq 2 -and $parts[0] -ceq 'deps' -and $parts[1] -cmatch $legacyName
+            $modern = $parts.Count -eq 5 -and $parts[0] -ceq 'build' -and $parts[1] -ceq $package -and
+              $parts[2] -cmatch '^[0-9a-f]{16}$' -and $parts[3] -ceq 'out' -and $parts[4] -ceq "$stem-$($parts[2]).exe"
+            if (!$legacy -and !$modern) { throw "Not an exact Cargo test output for $package/$target" }
+            $parent = $root
+            foreach ($part in $parts[0..($parts.Count - 2)]) {
+              $next = Normalize-CargoPath (Join-Path $parent $part)
+              $parent = Get-ExistingCargoPath $next -Directory
+              if ($parent -ine $next) { throw 'Cargo harness directory identity changed' }
+            }
+            if ([IO.Path]::GetDirectoryName($file) -ine $parent -or (Get-Item -LiteralPath $file).Length -le 0) {
+              throw 'Harness is missing or not a nonempty EXE in the exact output directory'
+            }
+            $file
+          }
+          $cargoMetadata = (& cargo metadata --locked --no-deps --format-version 1 --manifest-path Cargo.toml | Out-String) | ConvertFrom-Json -ErrorAction Stop
+          if ((Get-ExistingCargoPath $cargoMetadata.workspace_root -Directory) -ine (Get-ExistingCargoPath (Get-Location).Path -Directory)) { throw 'Cargo metadata workspace mismatch' }
+          $cargoTargetDir = Normalize-CargoPath $cargoMetadata.target_directory
+          $cargoBuildDir = Normalize-CargoPath $cargoMetadata.build_directory
+          $releaseDir = Normalize-CargoPath (Join-Path $cargoTargetDir "$env:SHINKI_BUILD_TARGET\release")
+          $buildReleaseDir = Normalize-CargoPath (Join-Path $cargoBuildDir "$env:SHINKI_BUILD_TARGET\release")
+          $depsDir = Normalize-CargoPath (Join-Path $buildReleaseDir 'deps')
+          foreach ($h in $harnesses) {
+            $packages = @($cargoMetadata.packages | Where-Object name -CEQ $h.package)
+            if ($packages.Count -ne 1) { throw "Ambiguous Cargo package: $($h.package)" }
+            $packageId = $packages[0].id
+            $declaredTargets = @($packages[0].targets | Where-Object { $_.name -ceq $h.target -and $h.kind -cin $_.kind })
+            if ($declaredTargets.Count -ne 1) { throw "Missing or ambiguous Cargo target: $($h.target)" }
+            $selector = $h.selector
+            $messages = @(& cargo test --locked --release --target $env:SHINKI_BUILD_TARGET --no-run --message-format=json -p $h.package @selector)
+            $objects = @(foreach ($line in $messages) { $line | ConvertFrom-Json -ErrorAction Stop })
+            $finished = @($objects | Where-Object reason -CEQ 'build-finished')
+            if ($finished.Count -ne 1 -or $finished[0].success -ne $true) { throw 'Cargo harness build unfinished' }
+            $matches = @($objects | Where-Object {
+              $_.reason -ceq 'compiler-artifact' -and $_.package_id -ceq $packageId -and $_.target.name -ceq $h.target -and
+              $h.kind -cin $_.target.kind -and $_.profile.test -eq $true -and $_.executable
+            })
+            if ($matches.Count -ne 1) { throw "Ambiguous test harness: $($h.target)" }
+            $rawArtifact = [string]$matches[0].executable
+            $expectedRelative = "$env:SHINKI_BUILD_TARGET\release\deps OR $env:SHINKI_BUILD_TARGET\release\build\$($h.package)\<hash>\out"
+            $actualRelative = '<unresolved>'
+            try {
+              $normalized = Normalize-CargoPath $rawArtifact
+              $actualRelative = [IO.Path]::GetRelativePath($cargoBuildDir, $normalized)
+              $declaredExecutables = @($matches[0].filenames | Where-Object { (Normalize-CargoPath $_) -ieq $normalized })
+              if ($declaredExecutables.Count -ne 1) { throw 'Artifact executable is not one exact compiler-artifact filename' }
+              $testExe = Get-ScopedCargoHarness $rawArtifact $h.package $h.target $buildReleaseDir
+              $actualRelative = [IO.Path]::GetRelativePath($cargoBuildDir, $testExe)
+            } catch {
+              throw "Unexpected harness executable $($h.target): expected '$expectedRelative'; actual '$actualRelative'; $($_.Exception.Message)"
+            }
+            $h.relative = $actualRelative
+            $h.path = $testExe
+            $h.sha256 = (Get-FileHash -LiteralPath $testExe -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Host "Compiled scoped harness $($h.target), Cargo output $($h.relative), SHA-256 $($h.sha256)"
+          }
+          # Same validated production build (default features, one release EXE).
+          cargo build --locked --release --target $env:SHINKI_BUILD_TARGET -p shinki-emu-manager --bin shinki-emu-manager
+          if ((Get-FileHash -LiteralPath 'Cargo.lock' -Algorithm SHA256).Hash.ToLowerInvariant() -cne $lockHash) { throw 'Cargo.lock changed during build' }
+          if (@(git status --porcelain --untracked-files=all).Count -ne 0) { throw 'Tracked build input changed' }
+          $releaseDir = Get-ExistingCargoPath $releaseDir -Directory
+          $exe = Get-ExistingCargoPath (Join-Path $releaseDir 'shinki-emu-manager.exe')
+          if ((Get-ExistingCargoPath ([IO.Path]::GetDirectoryName($exe)) -Directory) -ine $releaseDir -or (Get-Item -LiteralPath $exe).Length -le 0) { throw 'Missing or misplaced Manager executable' }
+          $artifact = Join-Path $env:RUNNER_TEMP 'shinki-manager-compile-only'
+          New-Item -ItemType Directory -Path $artifact | Out-Null
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
+          $copy = Join-Path $artifact 'shinki-emu-manager.exe'
+          Copy-Item -LiteralPath $exe -Destination $copy
+          if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash.ToLowerInvariant() -cne $hash) { throw 'Manager artifact copy failed' }
+          @("source=$actual", "source_tree=$env:SHINKI_SOURCE_TREE", "source_parent=$parent", "upstream=$env:SHINKI_UPSTREAM_COMMIT", "lock_sha256=$lockHash", "lock_git_blob=$lockBlob", "workflow_commit=$env:GITHUB_SHA", "product_version=$env:SHINKI_EMU_PRODUCT_VERSION", "corekit=$env:SHINKI_COREKIT_COMMIT", "roukaku=$env:SHINKI_ROUKAKU_COMMIT", "target=$env:SHINKI_BUILD_TARGET", "sha256=$hash", "bytes=$((Get-Item -LiteralPath $copy).Length)", "build_target=shinki-emu-manager/default-features", "artifact_kind=compile-only-not-runtime-package", "synthetic_tests_this_job=not-accepted", "clean_cli_source=$env:SHINKI_CLI_SOURCE_COMMIT", "hardware_gpu_tests=not-run", "gameplay_tests=not-run", "source_url=https://github.com/emulation376-bit/ShinkiEMU/tree/$actual") + $rustc | Set-Content -LiteralPath (Join-Path $artifact 'build-receipt.txt') -Encoding ascii
+          "compiled=true" >> $env:GITHUB_OUTPUT
+          # Bind fixture test results to the exact production EXE and source.
+          # No game or real library is used by these isolated fixtures.
+          $component = Join-Path $env:RUNNER_TEMP 'shinki-manager-components'
+          New-Item -ItemType Directory -Path $component | Out-Null
+          $testLog = Join-Path $component 'component-tests.txt'
+          New-Item -ItemType File -Path $testLog | Out-Null
+          $exeHash = $hash
+          $exeBytes = (Get-Item -LiteralPath $exe).Length
+          $results = @()
+          # The only added search paths are actual std Cargo release outputs
+          # and the five-member, hash-verified pinned DXC runtime above.
+          $beforePath = $env:PATH
+          $runtime = Join-Path $env:RUNNER_TEMP 'shinki-dxc-verified'
+          try {
+            $search = @($releaseDir, $runtime)
+            if (Test-Path -LiteralPath $depsDir -PathType Container) { $search += Get-ExistingCargoPath $depsDir -Directory }
+            $env:PATH = ($search -join ';') + ";$beforePath"
+            foreach ($h in $harnesses) {
+              if ((Get-FileHash -LiteralPath $h.path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $h.sha256) { throw 'Test harness changed after preparation' }
+              $listing = @(& $h.path --list)
+              if ($LASTEXITCODE -ne 0) { throw "Harness listing failed: $($h.target)" }
+              @("=== $($h.package)/$($h.target) LIST ===") + $listing | Add-Content -LiteralPath (Join-Path $component 'harness-list.txt') -Encoding utf8
+              foreach ($name in $h.tests) {
+                if (@($listing | Where-Object { $_ -ceq "${name}: test" }).Count -ne 1) { throw "Missing or duplicate exact test in harness list: $name" }
+                if ($name.Contains('__FINAL_')) { throw 'Unresolved scoped test placeholder' }
+                $PSNativeCommandUseErrorActionPreference = $false
+                try {
+                  $raw = @(& $h.path --exact $name --test-threads=1 2>&1)
+                  $code = $LASTEXITCODE
+                } finally {
+                  $PSNativeCommandUseErrorActionPreference = $true
+                }
+                $lines = @($raw | ForEach-Object { "$_" })
+                $label = "$($h.package)/$($h.target): $name"
+                @("=== $label ===") + $lines | Add-Content -LiteralPath $testLog -Encoding utf8
+                $lines | Write-Host
+                $named = @($lines | Where-Object { $_ -ceq "test $name ... ok" })
+                $summary = @($lines | Where-Object { $_ -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; \d+ filtered out; finished in [0-9.]+s$' })
+                if ($code -ne 0 -or $named.Count -ne 1 -or $summary.Count -ne 1) { throw "Named nonignored component test not proven: $label" }
+                $results += [ordered]@{ package = $h.package; target = $h.target; kind = $h.kind; test = $name; harness_sha256 = $h.sha256; harness_relative_to_build_directory = $h.relative; passed = 1; failed = 0; ignored = 0 }
+                if ((Get-FileHash -LiteralPath $h.path -Algorithm SHA256).Hash.ToLowerInvariant() -cne $h.sha256) { throw 'Test harness changed during tests' }
+                if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $exeHash -or
+                    (Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash.ToLowerInvariant() -cne $exeHash -or
+                    (Get-Item -LiteralPath $exe).Length -ne $exeBytes -or
+                    (Get-Item -LiteralPath $copy).Length -ne $exeBytes) { throw 'Production EXE changed during tests' }
+              }
+            }
+          } finally {
+            $env:PATH = $beforePath
+          }
+          if ($results.Count -ne 5 -or @($results | ForEach-Object test | Sort-Object -Unique).Count -ne 5) { throw 'Incomplete named test roster' }
+          if ((git rev-parse HEAD).Trim() -cne $actual -or (git rev-parse 'HEAD^{tree}').Trim() -cne $env:SHINKI_SOURCE_TREE -or
+              @(git status --porcelain --untracked-files=all).Count -ne 0 -or
+              (Get-FileHash -LiteralPath 'Cargo.lock' -Algorithm SHA256).Hash.ToLowerInvariant() -cne $lockHash -or
+              (git hash-object --path=Cargo.lock Cargo.lock).Trim() -cne $lockBlob) { throw 'Reviewed source/lock changed during tests' }
+          $testLogHash = (Get-FileHash -LiteralPath $testLog -Algorithm SHA256).Hash.ToLowerInvariant()
+          $componentReceipt = [ordered]@{
+            schema = 'shinki.core_package_component_ci.v1'; repository = $env:GITHUB_REPOSITORY
+            source = $actual; source_tree = $env:SHINKI_SOURCE_TREE; source_parent = $parent
+            upstream = $env:SHINKI_UPSTREAM_COMMIT; clean_cli_source = $env:SHINKI_CLI_SOURCE_COMMIT
+            workflow_commit = $env:GITHUB_SHA; run_id = $env:GITHUB_RUN_ID; attempt = $env:GITHUB_RUN_ATTEMPT
+            lock_sha256 = $lockHash; lock_git_blob = $lockBlob; rustc = $rustc; target = $env:SHINKI_BUILD_TARGET
+            artifact_root = 'cargo_metadata_target_directory'; harness_root = 'cargo_metadata_build_directory'; harness_membership = 'exact_package_hashed_out_or_legacy_deps'
+            exe_sha256 = $exeHash; exe_bytes = $exeBytes; exe_after_tests_sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+            test_log_sha256 = $testLogHash; tests = $results; passed = 5; failed = 0; ignored = 0
+            hardware_gpu_tests = 'not-run'; gameplay_tests = 'not-run'
+          }
+          $componentReceiptPath = Join-Path $component 'component-receipt.json'
+          $componentReceipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $componentReceiptPath -Encoding utf8
+          $componentReceiptHash = (Get-FileHash -LiteralPath $componentReceiptPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "All five named Core Package fixtures passed on the exact compiled release context. No game or real installation used." >> $env:GITHUB_STEP_SUMMARY
+          $rustc = @(& rustc -Vv)
+          @("source=$actual", "source_tree=$env:SHINKI_SOURCE_TREE", "source_parent=$parent", "upstream=$env:SHINKI_UPSTREAM_COMMIT", "lock_sha256=$lockHash", "lock_git_blob=$lockBlob", "workflow_commit=$env:GITHUB_SHA", "product_version=$env:SHINKI_EMU_PRODUCT_VERSION", "corekit=$env:SHINKI_COREKIT_COMMIT", "roukaku=$env:SHINKI_ROUKAKU_COMMIT", "target=$env:SHINKI_BUILD_TARGET", "sha256=$hash", "bytes=$((Get-Item -LiteralPath $copy).Length)", "build_target=shinki-emu-manager/default-features", "artifact_kind=compile-only-not-runtime-package", "synthetic_tests_this_job=5/5-release-scoped", "component_receipt_sha256=$componentReceiptHash", "component_log_sha256=$testLogHash", "clean_cli_source=$env:SHINKI_CLI_SOURCE_COMMIT", "hardware_gpu_tests=not-run", "gameplay_tests=not-run", "source_url=https://github.com/emulation376-bit/ShinkiEMU/tree/$actual") + $rustc | Set-Content -LiteralPath (Join-Path $artifact 'build-receipt.txt') -Encoding ascii
+          "tests_accepted=true" >> $env:GITHUB_OUTPUT
+          "Manager compiled from $actual; $env:SHINKI_BUILD_TARGET; SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
+      - name: Assemble unsigned local test runtime
+        id: assemble
+        if: ${{ always() && steps.compile.outputs.compiled == 'true' }}
+        env:
+          SHINKI_TESTS_ACCEPTED: ${{ steps.compile.outputs.tests_accepted }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $compiled = Join-Path $env:RUNNER_TEMP 'shinki-manager-compile-only'
+          $runtime = Join-Path $env:RUNNER_TEMP 'shinki-dxc-verified'
+          $artifact = Join-Path $env:RUNNER_TEMP 'shinki-manager-build'
+          New-Item -ItemType Directory -Path $artifact | Out-Null
+          $receipt = @(Get-Content -LiteralPath (Join-Path $compiled 'build-receipt.txt'))
+          $exe = Join-Path $compiled 'shinki-emu-manager.exe'
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $bytes = (Get-Item -LiteralPath $exe).Length
+          if ($bytes -le 0 -or "sha256=$hash" -cnotin $receipt -or "bytes=$bytes" -cnotin $receipt -or "source=$env:SHINKI_SOURCE_COMMIT" -cnotin $receipt -or 'hardware_gpu_tests=not-run' -cnotin $receipt -or "product_version=1.0.0-test.$($env:SHINKI_SOURCE_COMMIT.Substring(0,8))" -cnotin $receipt) { throw 'Compile receipt mismatch' }
+          if ("roukaku=$env:SHINKI_ROUKAKU_COMMIT" -cnotin $receipt -or "corekit=$env:SHINKI_COREKIT_COMMIT" -cnotin $receipt) { throw 'Dependency receipt mismatch' }
+          $component = Join-Path $env:RUNNER_TEMP 'shinki-manager-components'
+          $componentReceiptPath = Join-Path $component 'component-receipt.json'
+          $componentLogPath = Join-Path $component 'component-tests.txt'
+          $accepted = $env:SHINKI_TESTS_ACCEPTED -ceq 'true'
+          if ($accepted) {
+            $componentReceiptHash = (Get-FileHash -LiteralPath $componentReceiptPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $componentLogHash = (Get-FileHash -LiteralPath $componentLogPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ("component_receipt_sha256=$componentReceiptHash" -cnotin $receipt -or "component_log_sha256=$componentLogHash" -cnotin $receipt) { throw 'Component receipt/log changed before assembly' }
+            $componentReceipt = Get-Content -Raw -LiteralPath $componentReceiptPath | ConvertFrom-Json
+            if ($componentReceipt.source -cne $env:SHINKI_SOURCE_COMMIT -or $componentReceipt.source_tree -cne $env:SHINKI_SOURCE_TREE -or
+                $componentReceipt.exe_sha256 -cne $hash -or $componentReceipt.exe_after_tests_sha256 -cne $hash -or
+                $componentReceipt.exe_bytes -ne $bytes -or $componentReceipt.test_log_sha256 -cne $componentLogHash -or
+                $componentReceipt.passed -ne 5 -or $componentReceipt.failed -ne 0 -or $componentReceipt.ignored -ne 0) { throw 'Component result does not bind to this EXE/source' }
+          } elseif ('synthetic_tests_this_job=not-accepted' -cnotin $receipt) { throw 'Unaccepted compile receipt mismatch' }
+          Copy-Item -LiteralPath $exe -Destination $artifact
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $artifact 'shinki-emu-manager.exe')).Hash.ToLowerInvariant() -cne $hash) { throw 'Manager package copy mismatch' }
+          $dxcLock = Get-Content -Raw -LiteralPath 'Assets/Effects/dxc.lock.json' | ConvertFrom-Json
+          $archive = Join-Path $env:SHINKI_EMU_WORK_ROOT "downloads/$($dxcLock.sha256)/$($dxcLock.asset)"
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -cne $dxcLock.sha256) { throw 'DXC archive digest mismatch after compilation' }
+          $files = [ordered]@{
+            'dxcompiler.dll' = '0689e2fee0a1c9df8662a59680469f24e2a3ad7ce6bbbcc9284f7a83172bfc59'
+            'dxil.dll' = '64be2368211d257a038a7d4ea6bb3e24c878eb8d588c7b8414fccf759b69c2ac'
+            'LICENSE-MS.txt' = '734f72f239fe7b07b4c7203f294c1a7ce27095687278bab7e56d630d7c672963'
+            'LICENSE-LLVM.txt' = '729615317e28dd03907e46f0fc3b5e88f7853cee61d1a1471d2749335516b46f'
+            'LICENCE-MIT.txt' = '903df5512f7d02609fed0c780a9b704f5a3eeb6e4d84ebe42a29845c81899a3c'
+          }
+          foreach ($file in $files.Keys) {
+            $path = Join-Path $runtime $file
+            Copy-Item -LiteralPath $path -Destination $artifact
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $artifact $file)).Hash.ToLowerInvariant() -cne $files[$file]) { throw "DXC package file mismatch: $file" }
+          }
+          $receipt = @($receipt | Where-Object { $_ -cne 'artifact_kind=compile-only-not-runtime-package' })
+          $kind = if ($accepted) { 'unsigned-local-test-runtime' } else { 'unsigned-nonaccepted-local-test-runtime-do-not-install' }
+          $receipt += @("artifact_kind=$kind", "dxc_archive=$($dxcLock.sha256)", "dxcompiler_sha256=$($files['dxcompiler.dll'])", "dxil_sha256=$($files['dxil.dll'])", "dxc_license_ms_sha256=$($files['LICENSE-MS.txt'])", "dxc_license_llvm_sha256=$($files['LICENSE-LLVM.txt'])", "dxc_license_mit_sha256=$($files['LICENCE-MIT.txt'])")
+          # Use the source license locations from xtask/src/package.rs; this is
+          # an unsigned local test runtime, not a complete portable release.
+          # Use the same target/default features, lock, config and template as
+          # xtask/src/rust_licenses.rs, with the exact official host-tool version.
+          cargo install cargo-about --version 0.9.3 --locked --features cli --bin cargo-about
+          $aboutVersion = (cargo-about --version | Out-String).Trim()
+          if ($aboutVersion -cne 'cargo-about 0.9.3') { throw 'Wrong license generator version' }
+          $metadata = (& cargo metadata --locked --format-version 1 --filter-platform $env:SHINKI_BUILD_TARGET | Out-String) | ConvertFrom-Json
+          $slint = @($metadata.packages | Where-Object { $_.name -ceq 'slint' })
+          if ($slint.Count -ne 1 -or $slint[0].version -cne '1.18.1') { throw 'Ambiguous or wrong locked Slint' }
+          $slintLicense = Join-Path (Split-Path -Parent $slint[0].manifest_path) 'LICENSES/GPL-3.0-only.txt'
+          $noticeDir = Join-Path $env:RUNNER_TEMP 'shinki-licenses-generated'
+          New-Item -ItemType Directory -Path $noticeDir | Out-Null
+          $report = Join-Path $noticeDir 'rust-licenses.html'
+          cargo-about generate --locked --fail --manifest-path Source/Manager/shinki-emu-manager/Cargo.toml --config about.toml --output-file $report --target $env:SHINKI_BUILD_TARGET about.hbs
+          if (!(Test-Path -LiteralPath $report -PathType Leaf) -or (Get-Item -LiteralPath $report).Length -le 0) { throw 'Missing generated license report' }
+          $html = Get-Content -Raw -LiteralPath $report
+          if (!$html.Contains('ShinkiEMU Rust dependency licenses') -or !$html.Contains('<section>') -or !$html.Contains('<pre>') -or !$html.Contains('slint')) { throw 'Empty or invalid generated license report' }
+          # Same locked Git source URL derivation as rust_licenses::locked_source_links.
+          # All Git sources in this exact reviewed lock are HTTPS GitHub pins.
+          $rawLinks = @(foreach ($line in Get-Content -LiteralPath 'Cargo.lock') {
+            if ($line.StartsWith('source = "git+')) {
+              if ($line -cnotmatch '^source = "git\+https://github\.com/([^?"#]+)(?:\?[^"#]+)?#([0-9a-f]{40})"$') { throw 'Unsupported Git source in locked source links' }
+              $repo = $Matches[1] -creplace '\.git$', ''
+              "https://github.com/$repo/tree/$($Matches[2])"
+            }
+          }
+          )
+          $sourceLinks = @($rawLinks | Sort-Object -Unique)
+          $requiredLinks = @(
+            "https://github.com/Project-Shinkirou/RoukakuEngine/tree/$env:SHINKI_ROUKAKU_COMMIT",
+            "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit/tree/$env:SHINKI_COREKIT_COMMIT",
+            'https://github.com/mlua-rs/mlua/tree/ff96ed786295cae96f43ef1372bd22be0fbf7866'
+          )
+          if ($sourceLinks.Count -ne $requiredLinks.Count -or @(Compare-Object -ReferenceObject $requiredLinks -DifferenceObject $sourceLinks -CaseSensitive).Count -ne 0) { throw 'Unexpected pinned source roster' }
+          $sources = Join-Path $noticeDir 'pinned-sources.txt'
+          [IO.File]::WriteAllText($sources, ($sourceLinks -join [char]10) + [char]10, [Text.UTF8Encoding]::new($false))
+          # Exact license entries from xtask/src/package.rs::licenses, plus root notice.
+          $projectLicenses = [ordered]@{
+            'LICENSE-GPL-3.0' = 'licenses/manager/LICENSE-GPL-3.0'
+            'LICENSE-MIT' = 'licenses/manager/LICENSE-MIT'
+            'LICENSE-APACHE' = 'licenses/manager/LICENSE-APACHE'
+            'Source/Manager/shinki-emu-manager-ui-slint/material-1.1.0/LICENSE.md' = 'licenses/slint-material/LICENSE.md'
+            'Source/Manager/shinki-emu-manager-ui-slint/ui/icons/LICENSE' = 'licenses/material-symbols/LICENSE'
+            'Assets/Fonts/OFL-NotoSansJP.txt' = 'licenses/fonts/OFL-NotoSansJP.txt'
+            'Assets/Fonts/OFL-NotoSansSC.txt' = 'licenses/fonts/OFL-NotoSansSC.txt'
+            'Assets/Effects/Anime4KOriginal/LICENSE' = 'licenses/anime4k-original/LICENSE'
+            'THIRD_PARTY_NOTICES.md' = 'THIRD_PARTY_NOTICES.md'
+          }
+          $generatedLicenses = [ordered]@{
+            $slintLicense = 'licenses/slint/GPL-3.0-only.txt'
+            $report = 'licenses/rust-licenses.html'
+            $sources = 'licenses/pinned-sources.txt'
+          }
+          foreach ($file in $projectLicenses.Keys) {
+            $blob = (git rev-parse "HEAD:$file").Trim()
+            if ((git hash-object --path=$file $file).Trim() -cne $blob) { throw "Source license blob mismatch: $file" }
+          }
+          foreach ($map in @($projectLicenses,$generatedLicenses)) {
+            foreach ($file in $map.Keys) {
+              if (!(Test-Path -LiteralPath $file -PathType Leaf) -or (Get-Item -LiteralPath $file).Length -le 0) { throw "Missing license: $file" }
+              $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
+              $destination = Join-Path $artifact $map[$file]
+              New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
+              Copy-Item -LiteralPath $file -Destination $destination
+              if ((Get-FileHash -Algorithm SHA256 -LiteralPath $destination).Hash.ToLowerInvariant() -cne $hash) { throw "License copy mismatch: $file" }
+              $receipt += "license_sha256:$($map[$file])=$hash"
+            }
+          }
+          $receipt += @("license_generator=$aboutVersion", "license_target=$env:SHINKI_BUILD_TARGET", "license_features=manager-default", "pinned_git_sources=$($sourceLinks.Count)")
+          if ((git hash-object --path=Cargo.lock Cargo.lock).Trim() -cne 'ab379ea0bc383b11c3666fdb2497cb06df0d4fa7') { throw 'Lock changed during license generation' }
+          if (@(git status --porcelain --untracked-files=all).Count -ne 0) { throw 'Reviewed inputs changed during license generation' }
+          $receipt += 'official_release_package=false'
+          $receipt | Set-Content -LiteralPath (Join-Path $artifact 'build-receipt.txt') -Encoding ascii
+          $expected = @('shinki-emu-manager.exe', 'build-receipt.txt') + @($files.Keys) + @($projectLicenses.Values) + @($generatedLicenses.Values)
+          $actual = @(Get-ChildItem -LiteralPath $artifact -Force -File -Recurse | ForEach-Object {
+            $_.FullName.Substring($artifact.Length + 1).Replace('\', '/')
+          })
+          if ($actual.Count -ne $expected.Count -or @(Compare-Object -ReferenceObject $expected -DifferenceObject $actual -CaseSensitive).Count -ne 0) { throw 'Unexpected test package roster' }
+          $sums = @(foreach ($file in ($expected | Sort-Object)) {
+            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $artifact $file)).Hash.ToLowerInvariant()
+            "$h  $file"
+          })
+          $sums | Set-Content -LiteralPath (Join-Path $artifact 'SHA256SUMS') -Encoding ascii
+          "Unsigned local test runtime assembled with exact $($expected.Count + 1)-file roster; no game or hardware validation." >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload unsigned local test runtime
+        if: ${{ always() && steps.assemble.outcome == 'success' && steps.compile.outputs.tests_accepted == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shinkiemu-manager-win-x64-core-package-cli-runtime
+          path: ${{ runner.temp }}/shinki-manager-build
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload nonaccepted runtime for diagnosis only
+        if: ${{ always() && steps.assemble.outcome == 'success' && steps.compile.outputs.tests_accepted != 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shinkiemu-manager-win-x64-core-package-cli-NONACCEPTED-do-not-install
+          path: ${{ runner.temp }}/shinki-manager-build
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload exact scoped component receipt and log
+        if: ${{ always() && steps.compile.outputs.tests_accepted == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shinkiemu-manager-core-package-cli-components
+          path: ${{ runner.temp }}/shinki-manager-components
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload failed component diagnostics without acceptance receipt
+        if: ${{ always() && steps.compile.outputs.compiled == 'true' && steps.compile.outputs.tests_accepted != 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shinkiemu-manager-core-package-cli-NONACCEPTED-diagnostics
+          path: ${{ runner.temp }}/shinki-manager-components
+          if-no-files-found: warn
+          retention-days: 7
