@@ -1,0 +1,83 @@
+name: MCP passive status tests (fork CI)
+
+on:
+  push:
+    branches:
+      - dot/mcp-passive-observation-ci-20270101
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  test:
+    if: github.ref == 'refs/heads/dot/mcp-passive-observation-ci-20270101'
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          lfs: true
+          persist-credentials: false
+      - name: Verify exact reviewed payload
+        shell: pwsh
+        run: |
+          $expected = 'bbf69266d9484ddb559c29efacc7a056da56abd1'
+          $expectedTree = '78d7c23d5ad307bcb972baaea3dca92d60b81b7b'
+          $actual = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $actual -ne $env:GITHUB_SHA) {
+            throw 'Checkout does not match workflow commit'
+          }
+          $parent = git rev-parse 'HEAD^'
+          if ($LASTEXITCODE -ne 0 -or $parent -ne $expected) {
+            throw 'Unexpected source parent'
+          }
+          $tree = git rev-parse "${expected}^{tree}"
+          if ($LASTEXITCODE -ne 0 -or $tree -ne $expectedTree) {
+            throw 'Unexpected reviewed source tree'
+          }
+          $clean = @(git status --porcelain --untracked-files=all)
+          if ($LASTEXITCODE -ne 0 -or $clean.Count -ne 0) {
+            throw 'Checkout is not clean'
+          }
+          $changed = @(git diff --name-only $expected HEAD)
+          if ($LASTEXITCODE -ne 0 -or $changed.Count -ne 1 -or $changed[0] -ne '.github/workflows/mcp-passive-status-ci.yml') {
+            throw 'CI commit changes more than its workflow'
+          }
+      - name: Use stable toolchain
+        run: |
+          rustup update stable --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw 'Toolchain update failed' }
+          rustup show
+      - name: Discover and run passive status tests
+        shell: pwsh
+        run: |
+          $required = @(
+            'mcp::tests::passive_status_has_only_real_accepted_frame_metadata',
+            'mcp::tests::passive_status_never_queues_or_wakes_owner'
+          )
+          $listed = @(cargo test --locked -p shinki-emu-headless --lib passive_status -- --list --color never)
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Test discovery failed'
+          }
+          $listed | Write-Output
+          foreach ($test in $required) {
+            if ($listed -notcontains "${test}: test") {
+              throw "Expected test was not discovered: $test"
+            }
+          }
+          $result = @(cargo test --locked -p shinki-emu-headless --lib passive_status -- --color never)
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Passive status tests failed'
+          }
+          $result | Write-Output
+          foreach ($test in $required) {
+            if ($result -notcontains "test $test ... ok") {
+              throw "Expected test did not execute successfully: $test"
+            }
+          }
