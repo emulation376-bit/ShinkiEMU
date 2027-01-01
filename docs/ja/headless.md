@@ -41,10 +41,13 @@ description: コアの描画確認、入力リプレイ、null 音声、画像�
 | `game_open` | `{"game":"C:/Games/MyGame","record":true,"audio_device":"nullaudiodevice"}` |
 | `game_computer` | `{"actions":[{"type":"screenshot"}],"checkpoint":"initial"}` |
 | `game_computer` | `{"actions":[{"type":"keypress","key":"Space"},{"type":"wait","duration_ms":350}],"checkpoint":"after-space"}` |
+| `game_status` | `{}` (任意の参照専用メタデータ) |
 | `game_listen` | `{"duration_ms":2000}` |
 | `game_watch` | `{"duration_ms":1000,"frames":4}` |
 | `game_observe` | `{"duration_ms":2000,"frames":4}` |
 | `game_close` | `{}` |
+
+任意の `game_status` は、通常のオーナーの処理で最後に取得したネイティブセッションの状態、出力 epoch、取得からの経過時間、ホストが観測したフレーム数、最後に受理したフレームの ID・サイズ・既知の出力経路を返します。オーナーへのコマンド送信や起床、コアの再照会、コールバックの配信は行いません。状態不明や失敗時は固定のエラー分類を返し、ネイティブエラーテキストは含みません。フレームが存在しない場合や、出力 epoch が異なる場合があります。epoch が一致しても、現在のゲーム UI や入力受付を保証するものではありません。画像取得やクリック座標の更新は行わず、選択肢や入力消費を報告するものでもありません。`game_computer` の応答は従来通りです。
 
 無音テストではゲームのコピーを使い、`game_open` の `audio_device` に `nullaudiodevice` を指定します。省略時は通常再生です。
 

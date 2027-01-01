@@ -72,6 +72,25 @@ shinki-emu-manager headless-ui --page <PAGE> --output <DIR> [オプション]
 | `--demo-data <FILE>` | JSON ファイル | なし | 表示専用の自作デモデータ JSON。 |
 | `--settings-category` | `appearance` \| `system` \| `library-roots` \| `network` \| `translation` \| `input` \| `updates` \| `about` | `appearance` | 設定カテゴリ。従来の `translation` はツールのリアルタイム翻訳を開きます。 |
 
+### `core-package`
+
+デスクトップ（Windows、macOS、Linux）のローカル Core ZIP 管理です。ゲームを起動せず、ゲームライブラリのデータベースも変更しません。Manager UI と同じパッケージ検証、置換確認、ステージング、適用処理を使用します。
+
+```sh
+shinki-emu-manager core-package preview my-core.zip > preview.json
+shinki-emu-manager core-package stage my-core.zip --preview preview.json > staged.json
+# action が replace の場合、そのプレビューを明示的に承認する：
+shinki-emu-manager core-package stage my-core.zip --preview preview.json --confirm-replacement > staged.json
+# state が staged の場合、そのパッケージだけを適用する：
+shinki-emu-manager core-package activate --receipt staged.json
+```
+
+通常のデータディレクトリを使用するか、全コマンドの前に絶対パスの `SHINKI_EMU_DATA_DIR` を設定してください。プレビューの実ディレクトリ、プラグイン ID、バージョン、ZIP SHA-256、インストール済み/保留中のレシートを確認します。プレビューは構造と ZIP の同一性を検証し、完全なファイルハッシュおよびバイナリ検証はステージング時に行います。プレビューはディレクトリ、ロックファイル、一時スナップショット領域を作成する場合がありますが、パッケージを公開しません。ZIP またはスロットが変わるとプレビューは無効になります。置換には正確なプレビューと明示的な承認が必要で、強制オプションはありません。
+
+同じライブラリに対応する Manager プロセスが存在する場合、排他的なパッケージ操作は拒否されます。Manager MCP とインストール済み Core のパッチ実行は共有ロック、通常のコントローラー（GUI/headless-live）は排他ロックを保持します。別ディレクトリは独立しています。旧 Manager や外部の直接 DLL ローダーはこのロックに参加しないので、先に終了してください。ロックファイルを削除して実行中の所有権を解除しないでください。Manager は取得時に正規化したルートにアクセスを固定します。Windows のロックハンドルは削除・名前変更の共有を拒否します。外部によるディレクトリの置換・移動、および Unix でのロックファイルの unlink はこの協調プロトコルの対象外です。
+
+適用時にはステージ済みレシートと旧インストールレシートを再検証し、既存の単一パッケージ適用処理を使用します。他の保留パッケージには触れません。未完了の適用ログは通常の Manager 起動で復旧します。適用エラーはロールバック完了を保証しません。通常の Manager 起動でもステージ済みパッケージを適用できます。成功時は stdout に JSON、失敗時は stderr に JSON エラーと非ゼロ終了コードを返します。プレビュー/レシートは UTF-8 ファイルを使用してください。
+
 ### `patch`
 
 オフライン Luau ファイルパッチの一覧取得・適用・上書き復元を行います。

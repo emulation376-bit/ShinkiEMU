@@ -72,6 +72,25 @@ shinki-emu-manager headless-ui --page <PAGE> --output <DIR> [选项]
 | `--demo-data <FILE>` | JSON 文件 | 无 | 自定义仅用于展示的合成演示数据集。 |
 | `--settings-category` | `appearance` \| `system` \| `library-roots` \| `network` \| `translation` \| `input` \| `updates` \| `about` | `appearance` | 选择设置分类。旧值 `translation` 打开工具中的实时翻译。 |
 
+### `core-package`
+
+桌面端（Windows、macOS、Linux）本地原生核心 ZIP 管理，不打开游戏、不改动游戏库数据库。复用 Manager 界面原有的本地包校验、替换确认、暂存及激活机制。
+
+```sh
+shinki-emu-manager core-package preview my-core.zip > preview.json
+shinki-emu-manager core-package stage my-core.zip --preview preview.json > staged.json
+# 如果预览 action 是 replace，明确确认这一份精确预览：
+shinki-emu-manager core-package stage my-core.zip --preview preview.json --confirm-replacement > staged.json
+# 仅当暂存回执的 state 为 staged 时激活这一包：
+shinki-emu-manager core-package activate --receipt staged.json
+```
+
+使用默认数据目录，或在所有命令前设置绝对路径的 `SHINKI_EMU_DATA_DIR`。检查预览中的实际数据目录、插件 ID、版本、ZIP SHA-256 及已安装/待处理回执。预览验证包结构和 ZIP 身份，并非完整的二进制和文件哈希校验；暂存执行完整校验。预览可能创建目录、锁文件、待处理快照区域，但不发布核心包。ZIP 或槽位变化会使预览失效，替换必须同时提交精确预览和确认参数，无强制覆盖参数。相同已安装包不变，已授权的同一待处理包在校验后复用。
+
+独占包操作会在同库有合作的 Manager 所有者时拒绝。多个 Manager MCP 或已安装核心补丁程序可持共享锁；普通 Manager 控制器（GUI/headless-live）可激活和修改包，持独占锁。不同数据目录互不影响。旧版本 Manager、直接加载 DLL 或外部工具不遵守该锁，必须先关闭。不要删除锁文件解除运行中的所有权。Manager 始终使用取得租约时的规范化根目录。Windows 持锁句柄拒绝删除及重命名共享；外部替换或移动目录，以及 Unix 上删除锁文件，均不在协作式文件锁协议保障范围内。
+
+激活再次核对精确暂存回执和旧安装回执，调用现有单包激活机制，不处理其他待安装包。未完成的激活日志须由正常 Manager 启动恢复。激活报错不表示已回滚，需检查实际安装/启动结果。正常 Manager 启动也可按既有方式激活已暂存包。成功时 stdout 输出 JSON 回执，失败时 stderr 输出 JSON 错误并返回非零退出码。预览和回执文件使用 UTF-8。
+
 ### `patch`
 
 离线 Luau 文件补丁列举、应用与原位还原：

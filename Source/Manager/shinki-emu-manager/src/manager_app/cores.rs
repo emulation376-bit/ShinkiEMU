@@ -127,13 +127,13 @@ pub(super) struct PendingReplacement {
 }
 
 #[derive(Default)]
-struct InstallSlots {
-    installed: Option<CorePackageV2>,
-    pending: Option<CorePackageV2>,
+pub(super) struct InstallSlots {
+    pub(super) installed: Option<CorePackageV2>,
+    pub(super) pending: Option<CorePackageV2>,
 }
 
 impl InstallSlots {
-    fn read(cores: &Path, package_id: &str) -> Result<Self, String> {
+    pub(super) fn read(cores: &Path, package_id: &str) -> Result<Self, String> {
         // Capture both receipts together. The installer compares the exact
         // receipts again when it takes the installation lock to stage.
         let _lock = core_package::lock_install();
@@ -173,7 +173,7 @@ impl InstallSlots {
         self.installed.iter().chain(&self.pending)
     }
 
-    fn needs_replacement(&self, source: &InstallSource, archive_sha256: &str) -> bool {
+    pub(super) fn needs_replacement(&self, source: &InstallSource, archive_sha256: &str) -> bool {
         if self.pending.as_ref().is_some_and(|package| {
             &package.receipt.source == source
                 && package.receipt.archive_sha256 == archive_sha256

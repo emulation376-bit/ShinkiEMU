@@ -37,6 +37,32 @@ mod connection_test;
 mod controller;
 mod core_sources;
 mod cores;
+#[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+mod library_lease;
+#[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+mod package_cli;
+#[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+pub(super) use package_cli::run as run_package_command;
+
+#[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+pub(super) fn run_mcp() -> std::process::ExitCode {
+    let lease = match platform_data_dir()
+        .and_then(|root| library_lease::LibraryLease::shared(&root))
+    {
+        Ok(lease) => lease,
+        Err(error) => {
+            eprintln!("{error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let root = lease.root().to_owned();
+    let result = shinki_emu_headless::mcp::manager(move |name, registry| {
+        mcp_launch(&root, name, registry)
+    });
+    drop(lease);
+    result
+}
+
 #[cfg(not(any(target_os = "android", target_env = "ohos")))]
 mod extensions;
 mod family_config;
@@ -226,10 +252,18 @@ struct ShinkiEmuManagerController {
     key_capture: Option<input::KeyCapture>,
     store: store::StoreRuntime,
     self_update: self_update::State,
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+    _library_lease: library_lease::LibraryLease,
 }
 
 impl Drop for ShinkiEmuManagerController {
     fn drop(&mut self) {
+        // A download task may already be publishing synchronously. Do not
+        // release the desktop library lease while that publisher runs.
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+        if let Err(error) = self.core_downloads.shutdown_and_wait() {
+            tracing::error!(event = "shinki.emu.manager.core_download_shutdown_failed", diagnostic_code = %error);
+        }
         if let Some(cancel) = &self.scan_cancel {
             cancel.cancel();
         }

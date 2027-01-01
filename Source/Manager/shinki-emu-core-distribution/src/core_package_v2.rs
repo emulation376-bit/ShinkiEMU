@@ -1006,6 +1006,44 @@ pub fn apply_pending_v2(cores: &Path) -> Vec<(String, String)> {
     failures
 }
 
+/// Activate the exact staged receipt against the observed installed receipt.
+/// The caller must own the Manager library's exclusive process lease (no
+/// native module may be loaded). Unlike startup, never settle unrelated work
+/// or recover a pre-existing incomplete promotion on behalf of this command.
+pub fn activate_staged_v2(
+    cores: &Path,
+    expected: &InstallReceipt,
+    installed: Option<&InstallReceipt>,
+) -> Result<CorePackageV2, String> {
+    standalone()?;
+    let _lock = lock_install();
+    let pending = cores.join(PENDING);
+    check_directory_if_present(cores)?;
+    check_directory_if_present(&pending)?;
+    require_no_journal(&pending)?;
+    let entries = pending_entries(cores)?;
+    if !valid_slot(&expected.stem)
+        || entries.get(&expected.stem) != Some(&PendingKind::Install)
+        || installed
+            .is_some_and(|previous| entries.get(&previous.stem) == Some(&PendingKind::Remove))
+    {
+        return Err(PENDING_ERROR.into());
+    }
+    let staged = pending.join(&expected.stem);
+    let candidate = read_package_v2(&staged)?;
+    let previous = previous_install(cores, &candidate, None)?;
+    if &candidate.receipt != expected
+        || previous.as_ref().map(|p| &p.receipt) != installed
+        || !expected.is_authorized_against(installed)
+    {
+        return Err(REPLACE_REQUIRED.into());
+    }
+    promote(cores, &pending, &expected.stem)?;
+    let live = cores.join(&expected.stem);
+    verify_package_v2(&live, &candidate)?;
+    Ok(candidate)
+}
+
 fn apply_removal(cores: &Path, pending: &Path, stem: &str) -> Result<(), String> {
     if !valid_slot(&stem.to_ascii_lowercase()) {
         return Err(PENDING_ERROR.into());

@@ -311,6 +311,10 @@ impl ShinkiEmuManagerController {
         game_roots: Vec<PathBuf>,
     ) -> Result<Self, String> {
         fs::create_dir_all(&data_dir).map_err(|_| "SHINKI_EMU_DATA_DIRECTORY_CREATE")?;
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+        let library_lease = library_lease::LibraryLease::acquire(&data_dir)?;
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+        let data_dir = library_lease.root().to_owned();
         let mut library =
             Library::open(data_dir.join("library.sqlite3")).map_err(|error| match error {
                 LibraryError::SchemaIncompatible => {
@@ -522,6 +526,8 @@ impl ShinkiEmuManagerController {
             saf_paths: android_game_paths(&games),
             last_excluded: None,
             key_capture: None,
+            #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+            _library_lease: library_lease,
         };
         controller.navigation.selected_case_id = controller.first_visible_game()?;
         controller.restore_recognition()?;
@@ -781,10 +787,10 @@ fn binding(
 }
 #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
 pub(crate) fn mcp_launch(
+    root: &Path,
     name: &str,
     registry: &mut FamilyProviderRegistry,
 ) -> Result<shinki_emu_headless::mcp::Launch, String> {
-    let root = platform_data_dir()?;
     let db = root.join("library.sqlite3");
     if !db.is_file() {
         return Err("Open Manager and add the game first".into());
@@ -817,7 +823,7 @@ pub(crate) fn mcp_launch(
     if shinki_emu_patch::is_staging_path(&directory) {
         return Err("Private patch staging directory".into());
     }
-    let installed = recognition::installed(&recognition::directories(&root)?)?;
+    let installed = recognition::installed(&recognition::directories(root)?)?;
     let plugin = binding(
         &library,
         &installed,
@@ -868,7 +874,7 @@ pub(crate) fn mcp_launch(
     } else {
         None
     };
-    let extensions = shinki_emu_manager_core::extensions::ExtensionStore::new(&root).list()?;
+    let extensions = shinki_emu_manager_core::extensions::ExtensionStore::new(root).list()?;
     Ok(shinki_emu_headless::mcp::Launch {
         services: shinki_emu_headless::services::ServiceConfig {
             extensions,

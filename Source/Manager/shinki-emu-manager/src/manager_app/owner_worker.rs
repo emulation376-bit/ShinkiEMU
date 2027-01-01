@@ -446,6 +446,10 @@ pub(crate) fn apply_cli_patch(
     cancelled: Arc<AtomicBool>,
     progress: impl Fn(PatchProgress) + Send + Sync,
 ) -> Result<PatchResult, PatchError> {
+    #[cfg(not(target_os = "ios"))]
+    let _lease = platform_data_dir()
+        .and_then(|root| library_lease::LibraryLease::shared(&root))
+        .map_err(|error| PatchError::new(PatchErrorKind::TransformCoreMissing, error))?;
     let mut registry = FamilyProviderRegistry::new();
     let mut installed = None;
     let mut transform = |operation: &str,
@@ -453,9 +457,11 @@ pub(crate) fn apply_cli_patch(
                          parameters: std::borrow::Cow<'static, [u8]>,
                          signal: &AtomicBool| {
         if installed.is_none() {
-            let inventory = platform_data_dir()
-                .and_then(|path| recognition::directories(&path))
-                .and_then(|mut directories| {
+            #[cfg(not(target_os = "ios"))]
+            let directories = recognition::directories(_lease.root());
+            #[cfg(target_os = "ios")]
+            let directories = platform_data_dir().and_then(|path| recognition::directories(&path));
+            let inventory = directories.and_then(|mut directories| {
                     directories.retain(|path| {
                         !fs::symlink_metadata(path)
                             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)

@@ -231,6 +231,23 @@ impl CoreDownloads {
         Ok(true)
     }
 
+    /// Stop transferring jobs and wait for any synchronous package publisher
+    /// already running inside a task poll. A library owner must do this
+    /// before releasing its cross-process package lease. Runtime shutdown is
+    /// joined on a plain thread, also safe for callers in an async context.
+    pub fn shutdown_and_wait(&mut self) -> Result<(), String> {
+        for job in self.jobs.values() {
+            job.task.abort();
+        }
+        if let Some(runtime) = self.runtime.take() {
+            std::thread::spawn(move || drop(runtime))
+                .join()
+                .map_err(|_| "SHINKI_EMU_CORE_DOWNLOAD_RUNTIME")?;
+        }
+        self.jobs.clear();
+        Ok(())
+    }
+
     /// Jobs that ended since the last call.
     pub fn finished(&mut self) -> Vec<Finished> {
         let mut done = Vec::new();
@@ -542,5 +559,52 @@ impl<'a> DownloadCheck<'a> {
             return Err("SHINKI_EMU_CORE_DOWNLOAD_HASH_MISMATCH".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod lease_shutdown_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    #[test]
+    fn shutdown_waits_for_synchronous_package_publisher() {
+        let mut downloads = CoreDownloads::new(Arc::new(|_| {
+            Box::pin(async { Err("unused fetch fixture".into()) })
+        }));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (started, ready) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let done = Arc::new(AtomicBool::new(false));
+        let task_done = Arc::clone(&done);
+        runtime.spawn(async move {
+            started.send(()).unwrap();
+            blocked.recv().unwrap();
+            task_done.store(true, Ordering::SeqCst);
+        });
+        ready.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        downloads.runtime = Some(runtime);
+        let (begin_shutdown, beginning) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            begin_shutdown.send(()).unwrap();
+            let status = downloads.shutdown_and_wait();
+            finished.send(status).unwrap();
+        });
+        beginning.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        // A synchronous poll still owns publication until it returns.
+        let early = result.recv_timeout(std::time::Duration::from_millis(50));
+        release.send(()).unwrap();
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+        assert!(result.recv_timeout(std::time::Duration::from_secs(2)).unwrap().is_ok());
+        owner.join().unwrap();
+        assert!(done.load(Ordering::SeqCst));
     }
 }

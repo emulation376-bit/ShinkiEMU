@@ -35,6 +35,12 @@ enum Command {
     /// Play installed games over MCP stdio, using normal player settings.
     #[cfg(not(target_os = "ios"))]
     Mcp,
+    /// Preview, stage or activate a local native core package.
+    #[cfg(not(target_os = "ios"))]
+    CorePackage {
+        #[command(subcommand)]
+        command: CorePackageCommand,
+    },
     /// List or read resources from a core's read-only VFS.
     #[cfg(not(target_os = "ios"))]
     Vfs(shinki_emu_headless::vfs::Arguments),
@@ -47,6 +53,27 @@ enum Command {
     },
     #[command(flatten)]
     Extension(ExtensionCommand),
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+#[derive(clap::Subcommand)]
+pub(crate) enum CorePackageCommand {
+    /// Inspect a ZIP and the actual install slots; output a JSON preview.
+    Preview { archive: std::path::PathBuf },
+    /// Stage only the exact archive and slots in the saved preview.
+    Stage {
+        archive: std::path::PathBuf,
+        #[arg(long)]
+        preview: std::path::PathBuf,
+        /// Explicitly approve the replacement described by the exact preview.
+        #[arg(long)]
+        confirm_replacement: bool,
+    },
+    /// Activate only the exact staged receipt, with no active Manager owner.
+    Activate {
+        #[arg(long)]
+        receipt: std::path::PathBuf,
+    },
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
@@ -160,7 +187,9 @@ fn main() -> ExitCode {
         return match command {
             Command::Patch { command } => patch_cli::run(command),
             #[cfg(not(target_os = "ios"))]
-            Command::Mcp => shinki_emu_headless::mcp::manager(manager_app::mcp_launch),
+            Command::Mcp => manager_app::run_mcp(),
+            #[cfg(not(target_os = "ios"))]
+            Command::CorePackage { command } => manager_app::run_package_command(command),
             #[cfg(not(target_os = "ios"))]
             Command::Headless(command) => match command.mode {
                 HeadlessMode::Core(arguments) => shinki_emu_headless::run_manager_cli(*arguments),

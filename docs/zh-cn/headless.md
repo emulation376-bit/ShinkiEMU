@@ -41,10 +41,13 @@ CLI 的 `run.json` 和 MCP 原图响应中的 `services` 列出核心扩展、�
 | `game_open` | `{"game":"C:/Games/MyGame","record":true,"audio_device":"nullaudiodevice"}` |
 | `game_computer` | `{"actions":[{"type":"screenshot"}],"checkpoint":"initial"}` |
 | `game_computer` | `{"actions":[{"type":"keypress","key":"Space"},{"type":"wait","duration_ms":350}],"checkpoint":"after-space"}` |
+| `game_status` | `{}`（可选的只读元数据） |
 | `game_listen` | `{"duration_ms":2000}` |
 | `game_watch` | `{"duration_ms":1000,"frames":4}` |
 | `game_observe` | `{"duration_ms":2000,"frames":4}` |
 | `game_close` | `{}` |
+
+可选的 `game_status` 返回普通 owner 最近一次采样的原生会话状态、输出 epoch、距采样的时间，以及宿主观测的帧计数和最后接受帧的标识、尺寸及已知输出路径。它不向 owner 入队命令或唤醒 owner，不额外查询 Core 或交付回调。状态缺失或原生失败时只返回固定错误类别，不包含原生错误文本。可能尚无帧，也可能与当前输出 epoch 不同；即使 epoch 一致，也不能保证原生 UI 未发生变化。本查询不捕获像素，不更新点击坐标，也不报告游戏选项、输入是否可用或动作是否已消费。`game_computer` 的响应保持不变。
 
 静音测试请使用游戏副本，在 `game_open` 中指定 `audio_device` 为 `nullaudiodevice`。省略时沿用正常播放方式。
 

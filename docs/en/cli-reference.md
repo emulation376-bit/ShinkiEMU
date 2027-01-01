@@ -72,6 +72,25 @@ shinki-emu-manager headless-ui --page <PAGE> --output <DIR> [OPTIONS]
 | `--demo-data <FILE>` | JSON file | None | Optional display-only synthetic demo dataset. |
 | `--settings-category` | `appearance` \| `system` \| `library-roots` \| `network` \| `translation` \| `input` \| `updates` \| `about` | `appearance` | Selects a settings category. The legacy `translation` value opens Tools → Live translation. |
 
+### `core-package`
+
+Desktop native Core ZIP management (Windows, macOS and Linux), without opening a game or modifying the game library database. It uses the same local package manifest/target validation, replacement consent, staging, and promotion as the Manager UI.
+
+```sh
+shinki-emu-manager core-package preview my-core.zip > preview.json
+shinki-emu-manager core-package stage my-core.zip --preview preview.json > staged.json
+# For a preview whose action is "replace", explicitly approve that exact preview:
+shinki-emu-manager core-package stage my-core.zip --preview preview.json --confirm-replacement > staged.json
+# If the stage receipt says "staged", activate that package only:
+shinki-emu-manager core-package activate --receipt staged.json
+```
+
+Select the normal data directory, or set `SHINKI_EMU_DATA_DIR` to an absolute isolated Manager data directory before **all** commands. Review the preview's canonical data directory, plugin ID, version, archive SHA-256, and installed/pending receipts. Preview checks the package structure and archive identity, not the payload's complete binary/hash validation; stage performs the full checks. It may create the directory, permanent lock file and pending snapshot area, but publishes no package. A changed ZIP or changed slot invalidates the saved preview. A replacement requires the explicit flag in addition to that preview; there is no force flag. Identical installed archives are unchanged, and already-authorized identical pending packages are reused after payload verification.
+
+The exclusive package operation is refused while this library has a cooperating Manager owner. Multiple Manager MCP or installed-core patch processes can hold shared package access; a normal Manager controller (GUI or headless-live) holds exclusive access because it may change packages/activate pending work. Independent directories remain independent. Close any older Manager version or external/direct DLL loader using these files first; they do not honor this cooperative OS lock. Never delete the lock file to unlock a running process. Manager access stays bound to the canonical leased root. On Windows, an open lock handle denies delete and rename sharing; external replacement or moving of the directory, and Unix unlinking of the lock file, are outside this cooperative protocol.
+
+Activation verifies the exact stage receipt and old installed receipt again, invokes the existing single-package promotion, leaves unrelated pending packages alone, and returns an installed receipt only after verification. Unresolved promotion journals require normal Manager startup recovery. An activation error is not an assertion that rollback completed; inspect the package/startup result. Normal Manager startup can also activate already staged packages in the usual way. Only success returns a receipt on stdout; errors are JSON on stderr with nonzero exit. Use UTF-8 files for previews and receipts.
+
 ### `patch`
 
 Listing, applying, and restoring offline Luau file patches:
