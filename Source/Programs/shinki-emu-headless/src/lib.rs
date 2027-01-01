@@ -606,12 +606,63 @@ fn frame_wake_coalesces_without_losing_early_notifications() {
     ));
 }
 
+#[cfg(feature = "mcp")]
+#[derive(Clone, Copy)]
+struct SessionObservation {
+    state: u32,
+    output_epoch: u64,
+    sampled: Instant,
+}
+
+#[cfg(feature = "mcp")]
+#[derive(Clone, Copy)]
+enum DisplayedOrigin {
+    CpuLease,
+    Offscreen {
+        origin: Option<(u64, u64)>,
+        native_scene: bool,
+    },
+}
+
+#[cfg(feature = "mcp")]
+#[derive(Clone, Copy)]
+struct PassiveObservation {
+    sample: Option<SessionObservation>,
+    displayed: Option<(FrameIdentity, FrameInfo)>,
+    displayed_origin: Option<DisplayedOrigin>,
+    counts: OutputFrames,
+    poll_failed: bool,
+}
+
+#[cfg(feature = "mcp")]
+#[derive(Clone, Default)]
+struct ObservationMailbox(Arc<std::sync::Mutex<Option<PassiveObservation>>>);
+
+#[cfg(feature = "mcp")]
+impl ObservationMailbox {
+    fn publish(&self, observation: Option<PassiveObservation>) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = observation;
+        }
+    }
+
+    fn read(&self) -> Option<PassiveObservation> {
+        self.0.lock().ok().and_then(|slot| *slot)
+    }
+}
+
 struct Timeline<'a> {
     services: &'a mut Services,
     session: &'a mut NativeSession,
     due: Instant,
     latest: Option<FrameLease>,
     displayed: Option<(FrameIdentity, FrameInfo)>,
+    #[cfg(feature = "mcp")]
+    displayed_origin: Option<DisplayedOrigin>,
+    #[cfg(feature = "mcp")]
+    session_observation: Option<SessionObservation>,
+    #[cfg(feature = "mcp")]
+    observation_mailbox: Option<ObservationMailbox>,
     stage: Option<&'a mut OffscreenStage>,
     render_wake: Option<&'a FrameWake>,
     counts: OutputFrames,
@@ -637,6 +688,12 @@ impl<'a> Timeline<'a> {
             due: Instant::now(),
             latest: None,
             displayed: None,
+            #[cfg(feature = "mcp")]
+            displayed_origin: None,
+            #[cfg(feature = "mcp")]
+            session_observation: None,
+            #[cfg(feature = "mcp")]
+            observation_mailbox: None,
             stage,
             render_wake,
             counts: OutputFrames::default(),
@@ -666,9 +723,42 @@ impl<'a> Timeline<'a> {
         self.session.input(&events, Some(identity))?;
         Ok(())
     }
+    // Publication takes place *after* the existing owner poll, and the lock
+    // is never held across native calls or rendering.
+    #[cfg(feature = "mcp")]
+    fn publish_observation(&self, poll_failed: bool) {
+        if let Some(mailbox) = &self.observation_mailbox {
+            mailbox.publish(Some(PassiveObservation {
+                sample: self.session_observation,
+                displayed: self.displayed,
+                displayed_origin: self.displayed_origin,
+                counts: self.counts,
+                poll_failed,
+            }));
+        }
+    }
+
     fn poll(&mut self) -> Result<()> {
+        let result = self.poll_native();
+        #[cfg(feature = "mcp")]
+        self.publish_observation(result.is_err());
+        result
+    }
+
+    fn poll_native(&mut self) -> Result<()> {
         self.services.poll();
-        let state = self.session.state()?;
+        let state = self.session.state();
+        #[cfg(feature = "mcp")]
+        {
+            // Reuse the ordinary owner's state query (which may deliver callbacks).
+            // MCP observers must never perform an additional native query.
+            self.session_observation = state.as_ref().ok().map(|state| SessionObservation {
+                state: state.state,
+                output_epoch: state.output_epoch,
+                sampled: Instant::now(),
+            });
+        }
+        let state = state?;
         if state.state == abi::SESSION_FAILED {
             return Err(Error::Run(format!(
                 "core failed: {}: {}",
@@ -685,12 +775,18 @@ impl<'a> Timeline<'a> {
                 self.latest = None;
                 self.displayed = Some((identity, info));
                 self.acquired += 1;
-                if stage
-                    .accepted_scene_origin(identity)
-                    .is_some_and(|(target, _)| target == u64::MAX)
+                let origin = stage.accepted_scene_origin(identity);
+                let native_scene = stage.native_scene();
+                #[cfg(feature = "mcp")]
                 {
+                    self.displayed_origin = Some(DisplayedOrigin::Offscreen {
+                        origin,
+                        native_scene,
+                    });
+                }
+                if origin.is_some_and(|(target, _)| target == u64::MAX) {
                     self.counts.native_texture += 1;
-                } else if stage.native_scene() {
+                } else if native_scene {
                     self.counts.gpu_scene += 1;
                 } else {
                     self.counts.native_raster += 1;
@@ -706,6 +802,10 @@ impl<'a> Timeline<'a> {
                 stage.publish_cpu_lease(frame.clone()).map_err(Error::Run)?;
             }
             self.displayed = Some((frame.identity, frame.info));
+            #[cfg(feature = "mcp")]
+            {
+                self.displayed_origin = Some(DisplayedOrigin::CpuLease);
+            }
             self.counts.cpu_lease += 1;
             self.latest = Some(frame);
             self.acquired += 1;
@@ -743,6 +843,15 @@ impl<'a> Timeline<'a> {
         self.poll()?;
         self.due = next_sample_due(self.due, Instant::now())?;
         Ok(())
+    }
+}
+
+#[cfg(feature = "mcp")]
+impl Drop for Timeline<'_> {
+    fn drop(&mut self) {
+        if let Some(mailbox) = &self.observation_mailbox {
+            mailbox.publish(None);
+        }
     }
 }
 
