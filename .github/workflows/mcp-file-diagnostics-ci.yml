@@ -1,0 +1,187 @@
+name: MCP file diagnostics tests (fork CI)
+on:
+  push:
+    branches:
+      - dot/mcp-file-diagnostics-ci-20270101
+    paths:
+      - .github/workflows/mcp-file-diagnostics-ci.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-mcp-file-diagnostics-winx64-95043767
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository == 'emulation376-bit/ShinkiEMU' && github.ref == 'refs/heads/dot/mcp-file-diagnostics-ci-20270101' && !github.event.deleted
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      CARGO_INCREMENTAL: '0'
+      SHINKI_SOURCE_COMMIT: '95043767d047d5e341b5f4147d98ca330afd3c02'
+      SHINKI_SOURCE_PARENT: '4f09df88c063d62f382063a3357c6dc2a9a17cff'
+      SHINKI_SOURCE_TREE: '91350554ab46b03612cea527eabdf657e596ff2f'
+      SHINKI_UPSTREAM_COMMIT: '875504c937eaba22c4c12a25e672d63676d917fa'
+      SHINKI_COREKIT_COMMIT: 'df6b96652c9a7f23f2545df878a3d6420396ad05'
+      SHINKI_ROUKAKU_COMMIT: '0ab1e4b5dbee880bc13bc37de6c20844b2688534'
+      SHINKI_BUILD_TARGET: 'x86_64-pc-windows-msvc'
+    steps:
+      - name: Check out the workflow commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          lfs: true
+          persist-credentials: false
+      - name: Verify workflow-only child and select the reviewed source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Wrong workflow checkout' }
+          $parents = ((git rev-list --parents -n 1 HEAD).Trim() -split '\s+')
+          if ($parents.Count -ne 2 -or $parents[1] -cne $env:SHINKI_SOURCE_COMMIT) { throw 'Wrong single source parent' }
+          $changed = @(git diff --name-only $env:SHINKI_SOURCE_COMMIT HEAD)
+          if ($changed.Count -ne 1 -or $changed[0] -cne '.github/workflows/mcp-file-diagnostics-ci.yml') { throw 'Unexpected workflow payload' }
+          if (@(git status --porcelain --untracked-files=all).Count -ne 0) { throw 'Dirty checkout' }
+          foreach ($commit in @($env:GITHUB_SHA, $env:SHINKI_SOURCE_COMMIT, $env:SHINKI_SOURCE_PARENT)) {
+            $identities = @(git show -s --format='%ae%n%ce' $commit)
+            if ($identities.Count -ne 2 -or $identities[0] -cne $identities[1] -or $identities[0] -cnotmatch '^[0-9]+\+emulation376-bit@users\.noreply\.github\.com$') { throw 'Unexpected public commit identity' }
+          }
+          git checkout --detach $env:SHINKI_SOURCE_COMMIT
+          if ((git rev-parse 'HEAD^{tree}').Trim() -cne $env:SHINKI_SOURCE_TREE -or @(git status --porcelain --untracked-files=all).Count -ne 0) { throw 'Wrong or dirty reviewed source' }
+          git lfs fsck --objects HEAD
+      - name: Preflight pinned official DXC runtime and licenses
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $dxcLock = Get-Content -Raw -LiteralPath 'Assets/Effects/dxc.lock.json' | ConvertFrom-Json
+          if ($dxcLock.name -cne 'DirectXShaderCompiler' -or $dxcLock.version -cne '1.9.2609' -or
+              $dxcLock.asset -cne 'dxc_2026_09_29.zip' -or
+              $dxcLock.url -cne 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/dxc_2026_09_29.zip' -or
+              $dxcLock.sha256 -cne 'ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1' -or
+              $dxcLock.library -cne 'bin\x64\dxcompiler.dll' -or $dxcLock.validator -cne 'bin\x64\dxil.dll') { throw 'Unexpected official DXC lock' }
+          # .cargo/config.toml selects the workspace .work directory; pinned CoreKit
+          # inputs::download_checked uses downloads/<digest>/<asset> and rechecks SHA-256.
+          $workRoot = Join-Path $env:GITHUB_WORKSPACE '.work'
+          $download = Join-Path $workRoot "downloads/$($dxcLock.sha256)"
+          New-Item -ItemType Directory -Force -Path $download | Out-Null
+          $zip = Join-Path $download $dxcLock.asset
+          if (!(Test-Path -LiteralPath $zip -PathType Leaf)) {
+            Invoke-WebRequest -Uri $dxcLock.url -UserAgent 'Project-Shinkirou-build' -OutFile $zip
+          }
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -cne $dxcLock.sha256) { throw 'DXC archive digest mismatch' }
+          $runtime = Join-Path $env:RUNNER_TEMP 'shinki-dxc-verified'
+          New-Item -ItemType Directory -Path $runtime | Out-Null
+          $members = @(
+            @{ entry = $dxcLock.library; name = 'dxcompiler.dll'; hash = '0689e2fee0a1c9df8662a59680469f24e2a3ad7ce6bbbcc9284f7a83172bfc59' },
+            @{ entry = $dxcLock.validator; name = 'dxil.dll'; hash = '64be2368211d257a038a7d4ea6bb3e24c878eb8d588c7b8414fccf759b69c2ac' },
+            @{ entry = 'LICENSE-MS.txt'; name = 'LICENSE-MS.txt'; hash = '734f72f239fe7b07b4c7203f294c1a7ce27095687278bab7e56d630d7c672963' },
+            @{ entry = 'LICENSE-LLVM.txt'; name = 'LICENSE-LLVM.txt'; hash = '729615317e28dd03907e46f0fc3b5e88f7853cee61d1a1471d2749335516b46f' },
+            @{ entry = 'LICENCE-MIT.txt'; name = 'LICENCE-MIT.txt'; hash = '903df5512f7d02609fed0c780a9b704f5a3eeb6e4d84ebe42a29845c81899a3c' }
+          )
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            foreach ($member in $members) {
+              # CoreKit uses raw ZIP entry names, including literal backslashes.
+              $entries = @($archive.Entries | Where-Object FullName -CEQ $member.entry)
+              if ($entries.Count -ne 1) { throw "Missing or duplicate DXC entry: $($member.entry)" }
+              $entry = $entries[0]
+              if ($entry.Length -le 0 -or (($entry.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000 -or ($entry.ExternalAttributes -band 0x10)) { throw "Invalid DXC entry: $($member.entry)" }
+              $destination = Join-Path $runtime $member.name
+              [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination, $false)
+              if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant() -cne $member.hash) { throw "DXC file digest mismatch: $($member.name)" }
+            }
+          } finally {
+            $archive.Dispose()
+          }
+          "SHINKI_EMU_WORK_ROOT=$workRoot" >> $env:GITHUB_ENV
+          "DXC archive and all five official runtime/license members verified before compilation: $($dxcLock.sha256)" >> $env:GITHUB_STEP_SUMMARY
+      - name: NASM
+        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1
+        with:
+          version: '3.02'
+      - name: Verify source, smoke-link ATL, and execute diagnostics tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $actual = (git rev-parse HEAD).Trim()
+          if ($actual -cne $env:SHINKI_SOURCE_COMMIT) { throw "Wrong source commit: $actual" }
+          if ((git rev-parse 'HEAD^{tree}').Trim() -cne $env:SHINKI_SOURCE_TREE) { throw 'Wrong reviewed production tree' }
+          $parent = (git rev-parse 'HEAD^').Trim()
+          if ($parent -cne $env:SHINKI_SOURCE_PARENT) { throw "Wrong reviewed source parent: $parent" }
+          git merge-base --is-ancestor $env:SHINKI_UPSTREAM_COMMIT HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Reviewed source is not based on the declared upstream commit' }
+          $workspaceManifest = Get-Content -Raw -LiteralPath 'Cargo.toml'
+          $lockfile = Get-Content -Raw -LiteralPath 'Cargo.lock'
+          $lockHash = (Get-FileHash -LiteralPath 'Cargo.lock' -Algorithm SHA256).Hash.ToLowerInvariant()
+          $lockBlob = (git rev-parse 'HEAD:Cargo.lock').Trim()
+          if ($lockBlob -cne '09c782908dd5d41faea432c916533b2f689a57dc' -or (git hash-object --path=Cargo.lock Cargo.lock).Trim() -cne $lockBlob) { throw 'Frozen Cargo.lock blob mismatch' }
+          if (!$workspaceManifest.Contains($env:SHINKI_COREKIT_COMMIT) -or !$lockfile.Contains($env:SHINKI_COREKIT_COMMIT)) { throw 'CoreKit pin mismatch' }
+          if (!$workspaceManifest.Contains($env:SHINKI_ROUKAKU_COMMIT) -or !$lockfile.Contains($env:SHINKI_ROUKAKU_COMMIT)) { throw 'RoukakuEngine pin mismatch' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.ATL -property installationPath | Select-Object -First 1)
+          if (-not $vs) { throw 'MSVC x64 + ATL components were not found' }
+          & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          if (-not $env:VCToolsInstallDir) { throw 'x64 Visual Studio developer shell is not active' }
+          $atl = Join-Path $env:VCToolsInstallDir 'atlmfc\lib\x64\atls.lib'
+          if (!(Test-Path -LiteralPath $atl -PathType Leaf)) { throw "Missing selected MSVC x64 ATL library: $atl" }
+          Write-Host "Selected MSVC x64 ATL library: $atl"
+          $probe = Join-Path $env:RUNNER_TEMP 'shinki-atl-link-check'
+          New-Item -ItemType Directory -Path $probe | Out-Null
+          Push-Location $probe
+          try {
+            'int main(void) { return 0; }' | Set-Content -LiteralPath atl_probe.c -Encoding ascii
+            & cl.exe /nologo atl_probe.c /Fe:atl_probe.exe /link atls.lib
+          } finally {
+            Pop-Location
+          }
+          Write-Host 'ATL x64 link preflight passed; probe was not executed.'
+          cmake --version
+          ninja --version
+          nasm -v
+          rustup update stable --no-self-update
+          rustup target add $env:SHINKI_BUILD_TARGET
+          rustc -Vv
+          $env:SHINKI_EMU_PRODUCT_VERSION = '0.8.4-test.95043767'
+          $env:SHINKI_EMU_PRODUCT_SOURCE_COMMIT = $actual
+          function Test-Named([string[]]$cargoArgs, [string]$filter, [string[]]$required) {
+            $listed = @(cargo test --locked --target $env:SHINKI_BUILD_TARGET @cargoArgs $filter -- --list --color never)
+            if ($LASTEXITCODE -ne 0) { throw 'Test discovery failed' }
+            $listed | Write-Output
+            foreach ($test in $required) {
+              if ($listed -cnotcontains "${test}: test") { throw "Expected test was not discovered: $test" }
+            }
+            $result = @(cargo test --locked --target $env:SHINKI_BUILD_TARGET @cargoArgs $filter -- --color never)
+            if ($LASTEXITCODE -ne 0) { throw 'Diagnostic test failure' }
+            $result | Write-Output
+            foreach ($test in $required) {
+              if ($result -cnotcontains "test $test ... ok") { throw "Expected test did not execute successfully: $test" }
+            }
+          }
+          Test-Named @('-p','shinki-emu-core-host','--features','diagnostic-log','--lib') 'diagnostic_log::' @(
+            'diagnostic_log::file_only_tests::file_only_native_sink_preserves_protocol_stdout',
+            'diagnostic_log::file_only_tests::file_rotation_retains_the_existing_bounded_archive_contract',
+            'diagnostic_log::level_tests::reloading_changes_the_filter_used_by_native_diagnostics',
+            'diagnostic_log::level_tests::redaction_keeps_the_actionable_message_text',
+            'diagnostic_log::level_tests::redaction_covers_absolute_paths_with_spaces_and_urls'
+          )
+          Test-Named @('-p','shinki-emu-headless','--no-default-features','--features','mcp','--lib','--bin','shinki-emu-headless') 'diagnostic' @(
+            'mcp::diagnostics::tests::default_does_not_install_diagnostics',
+            'mcp::diagnostics::tests::path_is_only_a_local_startup_option',
+            'mcp::diagnostics::tests::invalid_directory_is_rejected_before_installing',
+            'mcp::diagnostics::tests::owner_receipts_distinguish_observed_cleanup_from_scope_exit',
+            'mcp::tests::game_open_cannot_enable_local_diagnostics',
+            'mcp_diagnostics_startup_argument'
+          )
+          Test-Named @('-p','shinki-emu-manager','--bin','shinki-emu-manager') 'mcp_diagnostics_startup_argument' @(
+            'mcp_diagnostics_startup_argument'
+          )
+          if ((Get-FileHash -LiteralPath 'Cargo.lock' -Algorithm SHA256).Hash.ToLowerInvariant() -cne $lockHash) { throw 'Cargo.lock changed during tests' }
+          if (@(git status --porcelain --untracked-files=all).Count -ne 0) { throw 'Tracked or unignored source changed' }
+          'All 12 required named diagnostic tests executed successfully. No gameplay or hardware testing.' >> $env:GITHUB_STEP_SUMMARY
