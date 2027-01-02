@@ -100,10 +100,10 @@ roukaku-media-core = { git = "https://github.com/Project-Shinkirou/RoukakuEngine
 roukaku-platform = { git = "https://github.com/Project-Shinkirou/RoukakuEngine", rev = "0ab1e4b5dbee880bc13bc37de6c20844b2688534" }
 roukaku-platform-common = { git = "https://github.com/Project-Shinkirou/RoukakuEngine", rev = "0ab1e4b5dbee880bc13bc37de6c20844b2688534" }
 
-shinki-emu-input = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "df6b96652c9a7f23f2545df878a3d6420396ad05" }
-shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "df6b96652c9a7f23f2545df878a3d6420396ad05" }
-shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "df6b96652c9a7f23f2545df878a3d6420396ad05" }
-shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "df6b96652c9a7f23f2545df878a3d6420396ad05", default-features = false }
+shinki-emu-input = { git = "https://github.com/emulation376-bit/ShinkiEMU-CoreKit", rev = "94d6a2c853e30710863bd744f9d6e407e8de540a" }
+shinki-emu-abi = { git = "https://github.com/emulation376-bit/ShinkiEMU-CoreKit", rev = "94d6a2c853e30710863bd744f9d6e407e8de540a" }
+shinki-emu-build = { git = "https://github.com/emulation376-bit/ShinkiEMU-CoreKit", rev = "94d6a2c853e30710863bd744f9d6e407e8de540a" }
+shinki-emu-sdk = { git = "https://github.com/emulation376-bit/ShinkiEMU-CoreKit", rev = "94d6a2c853e30710863bd744f9d6e407e8de540a", default-features = false }
 
 [patch.crates-io]
 i-slint-backend-android-activity = { path = "ThirdParty/slint-android" }
