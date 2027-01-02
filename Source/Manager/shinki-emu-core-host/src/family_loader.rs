@@ -1021,6 +1021,9 @@ impl LoadedFamilyPlugin {
             if gpu.sprite_sampling {
                 services.push(abi::ServiceEntry::new(abi::GPU_SPRITE_SAMPLING_SERVICE, 1, &abi::GPU_SPRITE_SAMPLING_MARKER));
             }
+            if let Some(mesh) = &gpu.mesh2d {
+                services.push(abi::ServiceEntry::new(abi::GPU_MESH2D_SERVICE, 1, mesh));
+            }
             if let Some(upscale) = &gpu.upscale {
                 services.push(abi::ServiceEntry::new(
                     abi::ASSET_UPSCALE_SERVICE,

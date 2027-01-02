@@ -148,14 +148,13 @@ impl GpuStage {
         let Some((device, queue)) = &self.device else {
             return Ok(None);
         };
-        let Some(target) = self
-            .targets
-            .iter_mut()
-            .flatten()
-            .find(|target| target.id == pending.target)
-        else {
+        let Some(slot) = self.targets.iter_mut().find(|slot| {
+            slot.as_ref().is_some_and(|target| target.id == pending.target)
+        }) else {
             return Ok(None);
         };
+        let result = (|| {
+            let target = slot.as_mut().unwrap();
         if target.gpu.is_none() {
             let mut gpu = RenderTarget::new(device);
             target.assets.restore(device, queue, &mut gpu.scene);
@@ -218,6 +217,13 @@ impl GpuStage {
             .as_ref()
             .filter(|frame| frame.identity == pending.identity)
             .cloned())
+        })();
+        // A failed predecessor was already removed from the queue. Retire the
+        // target so later retained mutations cannot bypass that failure.
+        if result.is_err() {
+            *slot = None;
+        }
+        result
     }
 }
 
@@ -229,6 +235,13 @@ pub(super) fn service(
         interop_d3d12: None,
         shared_texture: None,
         sprite_sampling: true,
+        mesh2d: Some(abi::GpuMesh2dServiceV1 {
+            header: abi::Header {
+                size: std::mem::size_of::<abi::GpuMesh2dServiceV1>() as u32,
+                version: 1,
+            },
+            submit: Some(submit_mesh2d),
+        }),
         feedback: Some(abi::GpuPresentationFeedbackV1 {
             header: abi::GpuPresentationFeedbackV1::HEADER,
             context: Arc::as_ptr(context).cast_mut().cast(),
@@ -375,99 +388,129 @@ unsafe extern "C" fn submit(
             return Err(Failure::status(abi::INVALID_ARGUMENT));
         }
         let frame = unsafe { &*frame };
-        let info = FrameInfo {
-            width: frame.raster.width,
-            height: frame.raster.height,
-            logical_width: frame.logical.width,
-            logical_height: frame.logical.height,
-            stride: frame
-                .raster
-                .width
-                .checked_mul(4)
-                .ok_or_else(|| Failure::status(abi::INVALID_ARGUMENT))?,
-            format: FrameFormat::Rgba8Srgb {
-                alpha: FrameAlpha::Opaque,
-            },
-            rows: FrameRowOrder::TopToBottom,
-        };
-        info.validate()
-            .map_err(|_| Failure::status(abi::INVALID_ARGUMENT))?;
-        if info
-            .required_bytes()
-            .is_none_or(|size| size > abi::GPU_MAX_IMAGE_BYTES)
-        {
-            return Err(Failure::status(abi::INVALID_ARGUMENT));
-        }
-        let mut gpu = context
-            .gpu
-            .lock()
-            .map_err(|_| Failure::status(abi::PANICKED))?;
-        let gpu = &mut *gpu;
-        let target = gpu
-            .targets
-            .iter_mut()
-            .flatten()
-            .find(|target| target.id == id)
-            .ok_or_else(|| Failure::status(abi::STALE_CONTEXT))?;
-        context
-            .require_epoch(target.epoch)
-            .map_err(Failure::status)?;
-        if frame.sequence <= target.sequence {
-            return Err(Failure::status(abi::STALE_CONTEXT));
-        }
-        if gpu.device.as_ref().is_some_and(|(device, _)| {
-            let max = device.limits().max_texture_dimension_2d;
-            info.width > max || info.height > max
-        }) {
-            return Err(Failure::status(abi::INVALID_ARGUMENT));
-        }
-        let mut commands = Vec::new();
-        unsafe { shinki_emu_sdk::gpu_scene::decode(frame, &mut commands) }
-            .map_err(Failure::status)?;
-        if gpu.deferred || target.deferred {
-            // Pending scenes and the recovery snapshot can outlive native close.
-            // Keep their pixel storage entirely within the host module.
-            for command in &mut commands {
-                own_pixels(command);
-            }
-        }
-        let scene = Arc::new(SceneFrame {
-            sequence: frame.sequence,
-            width: info.width,
-            height: info.height,
-            clear_rgba: frame.clear_rgba,
-            commands,
-            semantics: None,
-        });
-        if gpu.deferred || target.deferred {
-            let pending = context
-                .publish_pending(target.epoch, target.id, info, scene)
-                .map_err(Failure::status)?;
-            // Only frames with retained resource mutations must be replayed
-            // after a newer scene replaces them in the mailbox.
-            if target.pending.back().is_some_and(|previous| {
-                !previous
-                    .scene
-                    .commands
-                    .iter()
-                    .any(|command| resource_mutation(command).is_some())
-            }) {
-                target.pending.pop_back();
-            }
-            target.pending.push_back(pending);
-        } else {
-            let (device, queue) = gpu
-                .device
-                .as_ref()
-                .ok_or_else(|| Failure::status(abi::INVALID_STATE))?;
-            let (texture, lease, filtered) = target.draw(device, queue, &gpu.filter, &scene)?;
-            context
-                .publish_gpu((target.id, frame.sequence), target.epoch, info, texture, lease, filtered, None)
-                .map_err(Failure::status)?;
-        }
-        target.sequence = frame.sequence;
-        Ok(())
+        submit_scene(context, id, frame, |commands| unsafe {
+            shinki_emu_sdk::gpu_scene::decode(frame, commands)
+        })
     })
+}
+
+unsafe extern "C" fn submit_mesh2d(
+    pointer: *mut c_void,
+    id: u64,
+    frame: *const abi::GpuMeshSceneFrameV1,
+    error: *mut abi::Error,
+) -> abi::Status {
+    boundary(error, || {
+        let context = unsafe { context(pointer) }?;
+        if !frame.is_aligned() {
+            return Err(Failure::status(abi::INVALID_ARGUMENT));
+        }
+        unsafe { frame.cast::<abi::Header>().as_ref() }
+            .filter(|header| header.accepts::<abi::GpuMeshSceneFrameV1>())
+            .ok_or_else(|| Failure::status(abi::INVALID_ARGUMENT))?;
+        let frame = unsafe { &*frame };
+        if !frame.scene.header.accepts::<abi::GpuSceneFrameV1>() {
+            return Err(Failure::status(abi::INVALID_ARGUMENT));
+        }
+        submit_scene(context, id, &frame.scene, |commands| unsafe {
+            shinki_emu_sdk::gpu_scene::decode_mesh_scene(frame, commands)
+        })
+    })
+}
+
+fn submit_scene(
+    context: &FrameMailboxInner,
+    id: u64,
+    frame: &abi::GpuSceneFrameV1,
+    decode: impl FnOnce(&mut Vec<SceneCommand>) -> Result<(), abi::Status>,
+) -> Result<(), Failure> {
+    let info = FrameInfo {
+        width: frame.raster.width,
+        height: frame.raster.height,
+        logical_width: frame.logical.width,
+        logical_height: frame.logical.height,
+        stride: frame
+            .raster
+            .width
+            .checked_mul(4)
+            .ok_or_else(|| Failure::status(abi::INVALID_ARGUMENT))?,
+        format: FrameFormat::Rgba8Srgb {
+            alpha: FrameAlpha::Opaque,
+        },
+        rows: FrameRowOrder::TopToBottom,
+    };
+    info.validate()
+        .map_err(|_| Failure::status(abi::INVALID_ARGUMENT))?;
+    if info
+        .required_bytes()
+        .is_none_or(|size| size > abi::GPU_MAX_IMAGE_BYTES)
+    {
+        return Err(Failure::status(abi::INVALID_ARGUMENT));
+    }
+    let mut gpu = context
+        .gpu
+        .lock()
+        .map_err(|_| Failure::status(abi::PANICKED))?;
+    let gpu = &mut *gpu;
+    let target = gpu
+        .targets
+        .iter_mut()
+        .flatten()
+        .find(|target| target.id == id)
+        .ok_or_else(|| Failure::status(abi::STALE_CONTEXT))?;
+    context
+        .require_epoch(target.epoch)
+        .map_err(Failure::status)?;
+    if frame.sequence <= target.sequence {
+        return Err(Failure::status(abi::STALE_CONTEXT));
+    }
+    if gpu.device.as_ref().is_some_and(|(device, _)| {
+        let max = device.limits().max_texture_dimension_2d;
+        info.width > max || info.height > max
+    }) {
+        return Err(Failure::status(abi::INVALID_ARGUMENT));
+    }
+    let mut commands = Vec::new();
+    decode(&mut commands).map_err(Failure::status)?;
+    if gpu.deferred || target.deferred {
+        // Pending scenes and the recovery snapshot can outlive native close.
+        // Keep their pixel storage entirely within the host module.
+        for command in &mut commands {
+            own_pixels(command);
+        }
+    }
+    let scene = Arc::new(SceneFrame {
+        sequence: frame.sequence,
+        width: info.width,
+        height: info.height,
+        clear_rgba: frame.clear_rgba,
+        commands,
+        semantics: None,
+    });
+    if gpu.deferred || target.deferred {
+        let pending = context
+            .publish_pending(target.epoch, target.id, info, scene)
+            .map_err(Failure::status)?;
+        // Only frames with retained resource mutations must be replayed
+        // after a newer scene replaces them in the mailbox.
+        if target.pending.back().is_some_and(|previous| {
+            !previous.scene.commands.iter().any(|command| resource_mutation(command).is_some())
+        }) {
+            target.pending.pop_back();
+        }
+        target.pending.push_back(pending);
+    } else {
+        let (device, queue) = gpu
+            .device
+            .as_ref()
+            .ok_or_else(|| Failure::status(abi::INVALID_STATE))?;
+        let (texture, lease, filtered) = target.draw(device, queue, &gpu.filter, &scene)?;
+        context
+            .publish_gpu((target.id, frame.sequence), target.epoch, info, texture, lease, filtered, None)
+            .map_err(Failure::status)?;
+    }
+    target.sequence = frame.sequence;
+    Ok(())
 }
 
 unsafe extern "C" fn present_raster(
@@ -1183,6 +1226,262 @@ mod tests {
                 Some(displayed)
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires a native wgpu adapter"]
+    fn deferred_failed_predecessor_retires_mesh_successor() {
+        use roukaku_media_core::{
+            BlendMode, MeshMaterial2D, MeshVertex2D, TextureFilter2D, TextureFrame,
+        };
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        let mailbox = FrameMailbox::new();
+        mailbox.activate(9).unwrap();
+        let context = mailbox.inner_for_test();
+        {
+            let mut gpu = context.gpu.lock().unwrap();
+            gpu.device = Some((device, queue));
+            gpu.deferred = true;
+        }
+        let tables = service(context);
+        let mesh_table = tables.mesh2d.unwrap();
+        let feedback = tables.feedback.unwrap();
+        let services = [
+            abi::ServiceEntry::new(abi::GPU_SCENE_SERVICE, 1, &tables.scene),
+            abi::ServiceEntry::new(abi::GPU_MESH2D_SERVICE, 1, &mesh_table),
+            abi::ServiceEntry::new(abi::GPU_PRESENTATION_SERVICE, 1, &feedback),
+        ];
+        let mut req: abi::OpenRequest = unsafe { std::mem::zeroed() };
+        req.header = abi::Header::of::<abi::OpenRequest>();
+        req.session_epoch = 9;
+        req.services = services.as_ptr();
+        req.service_count = services.len();
+        let host = unsafe { shinki_emu_sdk::gpu_scene::GpuSceneHost::from_request(&req) }
+            .unwrap()
+            .unwrap();
+        let mut client = host.create().unwrap().unwrap();
+        mailbox.commit_gpu_open(9).unwrap();
+        let size = abi::Extent {
+            width: 2,
+            height: 2,
+        };
+        // Wire-valid predecessors are queued. An absent texture reference
+        // fails on the actual renderer; the retained upload must not be
+        // silently skipped to present the otherwise valid successor.
+        let mut frame = SceneFrame {
+            sequence: 1,
+            width: 2,
+            height: 2,
+            clear_rgba: [0; 4],
+            semantics: None,
+            commands: vec![
+                SceneCommand::UploadTexture {
+                    resource_id: "queued".into(),
+                    frame: TextureFrame::from_vec(1, 1, vec![255; 4]).unwrap(),
+                },
+            ],
+        };
+        let mesh = |texture: &str| SceneCommand::Mesh2D {
+            id: "mesh".into(),
+            texture_id: Some(texture.into()),
+            vertices: Arc::from([[0., 0.], [2., 0.], [0., 2.]].map(|position| MeshVertex2D {
+                position, uv: [0., 0.], premultiplied_rgba: [255; 4],
+            })),
+            indices: Arc::from([0, 1, 2]),
+            material: MeshMaterial2D::ColorTexture,
+            texture_filter: TextureFilter2D::Nearest,
+            blend: BlendMode::Opaque, opacity: 1.,
+        };
+        frame.commands.push(mesh("absent"));
+        client.submit(&frame, size).unwrap();
+        frame.sequence = 2;
+        frame.commands = vec![mesh("queued")];
+        client.submit(&frame, size).unwrap();
+        assert!(client.latest_displayed().unwrap().is_none());
+        let Some(StageFrame::PendingScene(pending)) = mailbox.stage_snapshot().unwrap() else {
+            panic!("expected queued successor");
+        };
+        assert!(mailbox.resolve_pending(&pending).is_err());
+        assert!(
+            context
+                .gpu
+                .lock()
+                .unwrap()
+                .targets
+                .iter()
+                .all(Option::is_none)
+        );
+        // No second application or receipt for a predecessor that failed.
+        assert!(mailbox.resolve_pending(&pending).unwrap().is_none());
+        assert!(client.latest_displayed().unwrap().is_none());
+        frame.sequence = 3;
+        assert!(client.submit(&frame, size).is_err());
+    }
+
+    #[test]
+    fn mesh_submission_rejects_bad_wire_and_copies_ordered_spans() {
+        let mailbox = FrameMailbox::new();
+        mailbox.activate(7).unwrap();
+        mailbox.commit_gpu_open(7).unwrap();
+        let context = mailbox.inner_for_test();
+        let tables = service(context);
+        let old = tables.scene.base;
+        let submit = tables.mesh2d.unwrap().submit.unwrap();
+        {
+            let mut gpu = context.gpu.lock().unwrap();
+            gpu.deferred = true;
+            gpu.targets[0] = Some(Target::new(1, 7));
+        }
+
+        let size = abi::Extent {
+            width: 1,
+            height: 1,
+        };
+        let pixels = [255; 4];
+        let upload = abi::GpuSceneCommandV1 {
+            op: abi::GPU_UPLOAD_TEXTURE,
+            resource: abi::Bytes::new(b"texture"),
+            image: abi::GpuImageV1 {
+                extent: size,
+                format: abi::GPU_IMAGE_RGBA8,
+                pixels: abi::Bytes::new(&pixels),
+                owner: pixels.as_ptr().cast(),
+                retain: Some(retain_test_pixels),
+                release: Some(release_test_pixels),
+            },
+            ..Default::default()
+        };
+        let mesh = abi::GpuSceneCommandV1 {
+            op: abi::GPU_MESH_2D,
+            id: abi::Bytes::new(b"mesh"),
+            resource: abi::Bytes::new(b"texture"),
+            mode: abi::GPU_BLEND_OPAQUE,
+            opacity: 1.0,
+            ..Default::default()
+        };
+        let rect = abi::GpuSceneCommandV1 {
+            op: abi::GPU_RECT,
+            id: abi::Bytes::new(b"overlay"),
+            rect: abi::GpuRectV1 {
+                width: 1,
+                height: 1,
+                ..Default::default()
+            },
+            color: [0, 255, 0, 255],
+            ..Default::default()
+        };
+        let mut vertices = [[0., 0.], [1., 0.], [0., 1.]].map(|position| abi::GpuMeshVertexV1 {
+            position,
+            uv: position,
+            premultiplied_rgba: [255; 4],
+        });
+        let mut indices = [0, 1, 2];
+        let send = |sequence,
+                    target,
+                    commands: &[abi::GpuSceneCommandV1],
+                    command_index,
+                    verts: &[abi::GpuMeshVertexV1],
+                    idx: &[u32]| {
+            let sidecar = abi::GpuMeshCommandV1 {
+                command_index,
+                material: abi::GPU_MESH_COLOR_TEXTURE,
+                texture_filter: abi::GPU_SAMPLE_NEAREST,
+                vertices: verts.as_ptr(),
+                vertex_count: verts.len(),
+                indices: idx.as_ptr(),
+                index_count: idx.len(),
+            };
+            let frame = abi::GpuMeshSceneFrameV1 {
+                header: abi::Header::of::<abi::GpuMeshSceneFrameV1>(),
+                scene: abi::GpuSceneFrameV1 {
+                    header: abi::Header::of::<abi::GpuSceneFrameV1>(),
+                    sequence,
+                    raster: size,
+                    logical: size,
+                    clear_rgba: [0; 4],
+                    commands: commands.as_ptr(),
+                    command_count: commands.len(),
+                },
+                meshes: &sidecar,
+                mesh_count: 1,
+            };
+            unsafe { submit(old.context, target, &frame, ptr::null_mut()) }
+        };
+        assert_eq!(
+            send(1, 1, &[upload, mesh], 1, &vertices, &[0, 4, 2]),
+            abi::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            send(1, 2, &[upload, mesh], 1, &vertices, &indices),
+            abi::STALE_CONTEXT
+        );
+        assert!(mailbox.stage_snapshot().unwrap().is_none());
+        {
+            let gpu = context.gpu.lock().unwrap();
+            let target = gpu.targets[0].as_ref().unwrap();
+            assert!(target.pending.is_empty());
+            assert_eq!(target.sequence, 0);
+        }
+        // Same command in the old V1 stride must not gain Mesh2D admission.
+        let old_frame = abi::GpuSceneFrameV1 {
+            header: abi::Header::of::<abi::GpuSceneFrameV1>(),
+            sequence: 1,
+            raster: size,
+            logical: size,
+            clear_rgba: [0; 4],
+            commands: &mesh,
+            command_count: 1,
+        };
+        assert_ne!(
+            unsafe { old.submit.unwrap()(old.context, 1, &old_frame, ptr::null_mut()) },
+            abi::OK
+        );
+        assert_eq!(
+            send(1, 1, &[upload, mesh, rect], 1, &vertices, &indices),
+            abi::OK
+        );
+        assert_eq!(
+            send(1, 1, &[mesh], 0, &vertices, &indices),
+            abi::STALE_CONTEXT
+        );
+        // Borrowed arrays can disappear immediately after callback return.
+        vertices[0].position = [999., 999.];
+        indices[0] = 99;
+        let Some(StageFrame::PendingScene(pending)) = mailbox.stage_snapshot().unwrap() else {
+            panic!("expected queued mesh frame");
+        };
+        assert!(matches!(
+            pending.scene.commands[0],
+            SceneCommand::UploadTexture { .. }
+        ));
+        match &pending.scene.commands[1] {
+            SceneCommand::Mesh2D {
+                vertices, indices, ..
+            } => {
+                assert_eq!(vertices[0].position, [0., 0.]);
+                assert_eq!(indices.as_ref(), &[0, 1, 2]);
+            }
+            _ => panic!("mesh order lost"),
+        }
+        assert!(matches!(
+            pending.scene.commands[2],
+            SceneCommand::Rect { .. }
+        ));
+        vertices[0].position = [0., 0.];
+        indices[0] = 0;
+        assert_eq!(send(2, 1, &[mesh], 0, &vertices, &indices), abi::OK);
+        // Retained upload in the older queued frame must precede the mesh-only successor.
+        let gpu = context.gpu.lock().unwrap();
+        let target = gpu.targets[0].as_ref().unwrap();
+        assert_eq!(target.sequence, 2);
+        assert_eq!(target.pending.len(), 2);
+        drop(gpu);
+        unsafe { old.destroy.unwrap()(old.context, 1) };
+        assert_eq!(send(3, 1, &[mesh], 0, &vertices, &indices), abi::STALE_CONTEXT);
     }
 
     #[test]

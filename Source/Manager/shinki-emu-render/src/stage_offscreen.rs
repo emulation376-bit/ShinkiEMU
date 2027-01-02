@@ -184,6 +184,97 @@ mod tests {
 
     #[test]
     #[ignore = "requires a native hardware GPU; no game files"]
+    fn offscreen_mesh_mixed_order_and_receipt() {
+        use roukaku_media_core::{
+            BlendMode, MeshMaterial2D, MeshVertex2D, RectI, SceneCommand, TextureFilter2D,
+            TextureFrame,
+        };
+        let epoch = 19;
+        let mut stage = OffscreenStage::new(epoch).unwrap();
+        let tables = stage.service().unwrap();
+        let mesh = tables.mesh2d.unwrap();
+        let feedback = tables.feedback.unwrap();
+        let services = [
+            abi::ServiceEntry::new(abi::GPU_SCENE_SERVICE, 1, &tables.scene),
+            abi::ServiceEntry::new(abi::GPU_PRESENTATION_SERVICE, 1, &feedback),
+            abi::ServiceEntry::new(abi::GPU_MESH2D_SERVICE, 1, &mesh),
+        ];
+        let mut request: abi::OpenRequest = unsafe { std::mem::zeroed() };
+        request.header = abi::Header::of::<abi::OpenRequest>();
+        request.session_epoch = epoch;
+        request.services = services.as_ptr();
+        request.service_count = services.len();
+        let host = unsafe { shinki_emu_sdk::gpu_scene::GpuSceneHost::from_request(&request) }
+            .unwrap()
+            .unwrap();
+        let mut client = host.create().unwrap().unwrap();
+        assert!(client.supports_mesh2d());
+
+        let vertices = [
+            ([0., 0.], [0., 0.]),
+            ([4., 0.], [1., 0.]),
+            ([4., 2.], [1., 1.]),
+            ([0., 2.], [0., 1.]),
+        ]
+        .map(|(position, uv)| MeshVertex2D {
+            position, uv, premultiplied_rgba: [255; 4],
+        });
+        let mut frame = SceneFrame {
+            sequence: 1,
+            width: 4,
+            height: 2,
+            clear_rgba: [255, 0, 0, 255],
+            commands: vec![
+                SceneCommand::UploadTexture {
+                    resource_id: "blue".into(),
+                    frame: TextureFrame::from_vec(1, 1, vec![0, 0, 255, 255]).unwrap(),
+                },
+                SceneCommand::PushClip { rect: RectI::new(1, 0, 3, 2) },
+                SceneCommand::Mesh2D {
+                    id: "triangles".into(),
+                    vertices: Arc::from(vertices),
+                    indices: Arc::from([0, 1, 2, 0, 2, 3]),
+                    material: MeshMaterial2D::ColorTexture,
+                    texture_id: Some("blue".into()),
+                    texture_filter: TextureFilter2D::Nearest,
+                    opacity: 1.,
+                    blend: BlendMode::Opaque,
+                },
+                SceneCommand::PopClip,
+                SceneCommand::Rect {
+                    id: "overlay".into(),
+                    x: 2, y: 0, width: 1, height: 2,
+                    rgba: [0, 255, 0, 255],
+                },
+            ],
+            semantics: None,
+        };
+        let logical = abi::Extent { width: 4, height: 2 };
+        client.submit(&frame, logical).unwrap();
+        assert!(client.latest_displayed().unwrap().is_none());
+        stage.commit_open().unwrap();
+        let (identity, _) = stage.poll().unwrap().unwrap();
+        assert_eq!(stage.accepted_scene_origin(identity), Some((client.target_id(), 1)));
+        assert_eq!(
+            stage.capture(identity).unwrap().pixels().unwrap(),
+            [255, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255, 0, 0, 255, 255].repeat(2)
+        );
+        assert_eq!(client.latest_displayed().unwrap().unwrap().sequence, 1);
+
+        // Release before use must fail without consuming the next sequence.
+        frame.sequence = 2;
+        frame.commands[0] = SceneCommand::ReleaseResource { resource_id: "blue".into() };
+        assert!(client.submit(&frame, logical).is_err());
+        assert_eq!(stage.poll().unwrap().unwrap().0, identity);
+        frame.commands.remove(0);
+        client.submit(&frame, logical).unwrap();
+        let (next, _) = stage.poll().unwrap().unwrap();
+        assert_ne!(next, identity);
+        assert_eq!(stage.accepted_scene_origin(next), Some((client.target_id(), 2)));
+    }
+
+    #[test]
+    #[ignore = "requires a native hardware GPU; no game files"]
     fn offscreen_receipt_and_capture_follow_actual_render_not_submission() {
         let epoch = 17;
         let mut stage = OffscreenStage::new(epoch).unwrap();

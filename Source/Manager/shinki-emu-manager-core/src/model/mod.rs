@@ -31,6 +31,7 @@ pub struct GpuServices {
     pub shared_texture: Option<shinki_emu_abi::SharedTextureV1>,
     pub feedback: Option<shinki_emu_abi::GpuPresentationFeedbackV1>,
     pub sprite_sampling: bool,
+    pub mesh2d: Option<shinki_emu_abi::GpuMesh2dServiceV1>,
     pub scene: shinki_emu_abi::GpuSceneServiceV2,
     pub upscale: Option<shinki_emu_abi::AssetUpscaleV1>,
 }
