@@ -1,0 +1,229 @@
+name: Fork Manager minimal hosted Mesh2D isolated package r2
+on:
+  push:
+    branches: ["ci/hosted-mesh2d-minimal-package-r2-20270102"]
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.repository == 'emulation376-bit/ShinkiEMU'
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      CARGO_INCREMENTAL: '0'
+      SHINKI_BUILD_TARGET: 'x86_64-pc-windows-msvc'
+      SHINKI_SOURCE_COMMIT: '66031a8efa40dbedad63f6be69eb4bf351e80cb9'
+      SHINKI_SOURCE_TREE: '5466ed566573d04d81278e5fabd202ebe69f7cdb'
+      SHINKI_COREKIT_COMMIT: '94d6a2c853e30710863bd744f9d6e407e8de540a'
+      SHINKI_ROUKAKU_COMMIT: '0ab1e4b5dbee880bc13bc37de6c20844b2688534'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 4
+          lfs: true
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: Project-Shinkirou/shinki-metadata
+          ref: 80295162fafc183b1527ec2552b26cab17f1ec2c
+          path: .work/shinki-metadata
+          persist-credentials: false
+      - name: Verify exact CI-only payload and shared dependency identity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git rev-parse HEAD^).Trim() -cne '29c5ea0ee1a7be8bf01054a8cc4d59b0b8c2f726' -or (git rev-parse 'HEAD^^').Trim() -cne 'c33f733a976fce045aa2e370ec96435d0da8dfa7' -or (git rev-parse 'HEAD^^^').Trim() -cne $env:SHINKI_SOURCE_COMMIT -or (git rev-parse 'HEAD^^^^{tree}').Trim() -cne $env:SHINKI_SOURCE_TREE) { throw 'Wrong source chain' }
+          $expected = @('.github/workflows/ci-hosted-mesh2d-minimal-package-r2.yml')
+          $actual = @(git diff --name-only HEAD^ HEAD)
+          if ($actual.Count -ne $expected.Count -or @(Compare-Object $expected $actual -CaseSensitive).Count) { throw 'Unexpected CI payload' }
+          foreach ($f in @('Cargo.lock','Cargo.toml','Source/Manager/shinki-emu-render/Cargo.toml')) {
+            $base = (git show "$($env:SHINKI_SOURCE_COMMIT):$f" | Out-String).TrimEnd()
+            $expectedText = $base.Replace('https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit','https://github.com/emulation376-bit/ShinkiEMU-CoreKit').Replace('df6b96652c9a7f23f2545df878a3d6420396ad05',$env:SHINKI_COREKIT_COMMIT)
+            $current = (Get-Content -LiteralPath $f -Raw).TrimEnd()
+            if ($current.Replace("`r`n","`n") -cne $expectedText.Replace("`r`n","`n")) { throw "Unexpected pin edit: $f" }
+          }
+          $m = (cargo metadata --locked --format-version 1 --filter-platform $env:SHINKI_BUILD_TARGET | Out-String) | ConvertFrom-Json
+          $packages = @($m.packages | Where-Object {$_.source -match 'ShinkiEMU-CoreKit|RoukakuEngine'})
+          if (@($packages | Group-Object name | Where-Object Count -ne 1).Count) { throw 'Duplicate package identity' }
+          $core = @($packages | Where-Object source -match 'ShinkiEMU-CoreKit')
+          $names = @('shinki-emu-input','shinki-emu-abi','shinki-emu-build','shinki-emu-sdk','shinki-emu-wgpu-interop-30')
+          if ($core.Count -ne 5 -or @(Compare-Object $names @($core.name) -CaseSensitive).Count -or @($core | Where-Object {$_.source -cne "git+https://github.com/emulation376-bit/ShinkiEMU-CoreKit?rev=$($env:SHINKI_COREKIT_COMMIT)#$($env:SHINKI_COREKIT_COMMIT)"}).Count) { throw 'Wrong CoreKit closure' }
+          if (@($packages | Where-Object {$_.source -match 'RoukakuEngine' -and $_.source -cne "git+https://github.com/Project-Shinkirou/RoukakuEngine?rev=$($env:SHINKI_ROUKAKU_COMMIT)#$($env:SHINKI_ROUKAKU_COMMIT)"}).Count) { throw 'Wrong Roukaku closure' }
+          $packages | Format-Table name,source -AutoSize
+      - name: Preflight pinned official DXC runtime and licenses
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $dxcLock = Get-Content -Raw -LiteralPath 'Assets/Effects/dxc.lock.json' | ConvertFrom-Json
+          if ($dxcLock.name -cne 'DirectXShaderCompiler' -or $dxcLock.version -cne '1.9.2609' -or
+              $dxcLock.asset -cne 'dxc_2026_09_29.zip' -or
+              $dxcLock.url -cne 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.9.2609/dxc_2026_09_29.zip' -or
+              $dxcLock.sha256 -cne 'ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1' -or
+              $dxcLock.library -cne 'bin\x64\dxcompiler.dll' -or $dxcLock.validator -cne 'bin\x64\dxil.dll') { throw 'Unexpected official DXC lock' }
+          # .cargo/config.toml selects the workspace .work directory; pinned CoreKit
+          # inputs::download_checked uses downloads/<digest>/<asset> and rechecks SHA-256.
+          $workRoot = Join-Path $env:GITHUB_WORKSPACE '.work'
+          $download = Join-Path $workRoot "downloads/$($dxcLock.sha256)"
+          New-Item -ItemType Directory -Force -Path $download | Out-Null
+          $zip = Join-Path $download $dxcLock.asset
+          if (!(Test-Path -LiteralPath $zip -PathType Leaf)) {
+            Invoke-WebRequest -Uri $dxcLock.url -UserAgent 'Project-Shinkirou-build' -OutFile $zip
+          }
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -cne $dxcLock.sha256) { throw 'DXC archive digest mismatch' }
+          $runtime = Join-Path $env:RUNNER_TEMP 'shinki-dxc-verified'
+          New-Item -ItemType Directory -Path $runtime | Out-Null
+          $members = @(
+            @{ entry = $dxcLock.library; name = 'dxcompiler.dll'; hash = '0689e2fee0a1c9df8662a59680469f24e2a3ad7ce6bbbcc9284f7a83172bfc59' },
+            @{ entry = $dxcLock.validator; name = 'dxil.dll'; hash = '64be2368211d257a038a7d4ea6bb3e24c878eb8d588c7b8414fccf759b69c2ac' },
+            @{ entry = 'LICENSE-MS.txt'; name = 'LICENSE-MS.txt'; hash = '734f72f239fe7b07b4c7203f294c1a7ce27095687278bab7e56d630d7c672963' },
+            @{ entry = 'LICENSE-LLVM.txt'; name = 'LICENSE-LLVM.txt'; hash = '729615317e28dd03907e46f0fc3b5e88f7853cee61d1a1471d2749335516b46f' },
+            @{ entry = 'LICENCE-MIT.txt'; name = 'LICENCE-MIT.txt'; hash = '903df5512f7d02609fed0c780a9b704f5a3eeb6e4d84ebe42a29845c81899a3c' }
+          )
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            foreach ($member in $members) {
+              # CoreKit uses raw ZIP entry names, including literal backslashes.
+              $entries = @($archive.Entries | Where-Object FullName -CEQ $member.entry)
+              if ($entries.Count -ne 1) { throw "Missing or duplicate DXC entry: $($member.entry)" }
+              $entry = $entries[0]
+              if ($entry.Length -le 0 -or (($entry.ExternalAttributes -shr 16) -band 0xF000) -eq 0xA000 -or ($entry.ExternalAttributes -band 0x10)) { throw "Invalid DXC entry: $($member.entry)" }
+              $destination = Join-Path $runtime $member.name
+              [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destination, $false)
+              if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant() -cne $member.hash) { throw "DXC file digest mismatch: $($member.name)" }
+            }
+          } finally {
+            $archive.Dispose()
+          }
+          "SHINKI_EMU_WORK_ROOT=$workRoot" >> $env:GITHUB_ENV
+          "DXC archive and all five official runtime/license members verified before compilation: $($dxcLock.sha256)" >> $env:GITHUB_STEP_SUMMARY
+      - name: NASM
+        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1
+        with:
+          version: '3.02'
+      - name: Build and stage official isolated Manager package
+        id: build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $actual = $env:SHINKI_SOURCE_COMMIT
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.ATL -property installationPath | Select-Object -First 1)
+          if (-not $vs) { throw 'MSVC x64 + ATL components were not found' }
+          & (Join-Path $vs 'Common7\Tools\Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          if (-not $env:VCToolsInstallDir) { throw 'x64 Visual Studio developer shell is not active' }
+          $atl = Join-Path $env:VCToolsInstallDir 'atlmfc\lib\x64\atls.lib'
+          if (!(Test-Path -LiteralPath $atl -PathType Leaf)) { throw "Missing selected MSVC x64 ATL library: $atl" }
+          Write-Host "Selected MSVC x64 ATL library: $atl"
+          $probe = Join-Path $env:RUNNER_TEMP 'shinki-atl-link-check'
+          New-Item -ItemType Directory -Path $probe | Out-Null
+          Push-Location $probe
+          try {
+            'int main(void) { return 0; }' | Set-Content -LiteralPath atl_probe.c -Encoding ascii
+            & cl.exe /nologo atl_probe.c /Fe:atl_probe.exe /link atls.lib
+          } finally {
+            Pop-Location
+          }
+          Write-Host 'ATL x64 link preflight passed; probe was not executed.'
+          cmake --version
+          ninja --version
+          nasm -v
+          rustup update stable --no-self-update
+          rustup target add $env:SHINKI_BUILD_TARGET
+          rustc -Vv
+          cargo install cargo-about --version 0.9.3 --locked --features cli --bin cargo-about
+          if ((cargo-about --version | Out-String).Trim() -cne 'cargo-about 0.9.3') { throw 'Wrong cargo-about' }
+          $metadataRoot = Join-Path $env:GITHUB_WORKSPACE '.work/shinki-metadata'
+          if ((git -C $metadataRoot rev-parse HEAD).Trim() -cne '80295162fafc183b1527ec2552b26cab17f1ec2c' -or @(git -C $metadataRoot status --porcelain).Count) { throw 'Wrong metadata checkout' }
+          if ((git -C $metadataRoot hash-object LICENSE).Trim() -cne 'ce067e95a9c6cceac516f6dd782b9551ad00c891') { throw 'Metadata license mismatch' }
+          $metadataNotices = [ordered]@{'LICENSE'='ce067e95a9c6cceac516f6dd782b9551ad00c891';'LICENSES/CC0-1.0.txt'='0e259d42c996742e9e3cba14c677129b2c1b6311';'LICENSES/MIT.txt'='96c4604019e0fc189fcbfceadc3f3dd24fa0a192';'LICENSES/Apache-2.0.txt'='1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d'}
+          foreach ($file in $metadataNotices.Keys) { if (!(Test-Path -LiteralPath (Join-Path $metadataRoot $file) -PathType Leaf) -or (git -C $metadataRoot hash-object $file).Trim() -cne $metadataNotices[$file]) { throw "Metadata license mismatch: $file" } }
+          $env:SHINKI_EMU_METADATA_DIR = $metadataRoot
+          $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE '.work/m'
+          $env:SHINKI_EMU_PRODUCT_VERSION = '0.8.4-test.66031a8e'
+          $env:SHINKI_EMU_PRODUCT_SOURCE_COMMIT = $env:GITHUB_SHA
+          $metadataPreflight = Join-Path $env:RUNNER_TEMP 'shinki-metadata-preflight'
+          cargo xtask metadata build --out $metadataPreflight
+          $indexPath = Join-Path $metadataPreflight 'v1/index.json'
+          if (!(Test-Path -LiteralPath $indexPath -PathType Leaf)) { $indexPath = Join-Path $metadataPreflight 'index.json' }
+          $index = Get-Content -LiteralPath $indexPath -Raw | ConvertFrom-Json
+          if ($index.schema -cne 'shinki.emu.metadata.index.v1' -or $index.files.Count -le 0) { throw 'Metadata preflight snapshot invalid' }
+          Write-Host "Official metadata preflight generated $($index.files.Count) indexed files"
+          $compileOnly = Join-Path $env:RUNNER_TEMP 'shinki-mesh2d-manager-compile-only'
+          if (Test-Path -LiteralPath $compileOnly) { throw 'Compile-only output already exists' }
+          New-Item -ItemType Directory -Path $compileOnly | Out-Null
+          $licenses = Join-Path $compileOnly 'licenses'
+          New-Item -ItemType Directory -Path $licenses | Out-Null
+          foreach ($file in @('LICENSE-GPL-3.0','LICENSE-MIT','LICENSE-APACHE','THIRD_PARTY_NOTICES.md')) { Copy-Item -LiteralPath $file -Destination $licenses }
+          cargo-about generate --locked --fail --manifest-path Source/Manager/shinki-emu-manager/Cargo.toml --config about.toml --output-file (Join-Path $licenses 'rust-licenses.html') --target $env:SHINKI_BUILD_TARGET about.hbs
+          $m = (cargo metadata --locked --format-version 1 --filter-platform $env:SHINKI_BUILD_TARGET | Out-String) | ConvertFrom-Json
+          $manager = @($m.packages | Where-Object name -ceq 'shinki-emu-manager')
+          if ($manager.Count -ne 1) { throw 'Manager identity mismatch' }
+          $messages = Join-Path $env:RUNNER_TEMP 'shinki-package-build.jsonl'
+          cargo build --locked --release -p shinki-emu-manager --target $env:SHINKI_BUILD_TARGET --target-dir $env:CARGO_TARGET_DIR --bin shinki-emu-manager --message-format=json | Set-Content -LiteralPath $messages -Encoding utf8
+          $executables = @(foreach ($line in Get-Content -LiteralPath $messages) {
+            $record = $line | ConvertFrom-Json
+            if ($record.reason -ceq 'compiler-artifact' -and $record.package_id -ceq $manager[0].id -and $record.target.name -ceq 'shinki-emu-manager' -and $record.target.kind -ccontains 'bin' -and !$record.profile.test -and $record.executable) { $record.executable }
+          })
+          if ($executables.Count -ne 1) { throw 'Expected unique Manager executable' }
+          $path = $executables[0]
+          if ($path.StartsWith('\\?\')) { $path = $path.Substring(4) }
+          $exe = Get-Item -LiteralPath $path
+          $prefix = [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) + [IO.Path]::DirectorySeparatorChar
+          if (!$exe.FullName.StartsWith($prefix,[StringComparison]::OrdinalIgnoreCase) -or $exe.Length -le 0 -or $exe.PSIsContainer -or ($exe.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid artifact path' }
+          Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $compileOnly 'shinki-emu-manager.exe')
+          $binaryHash = (Get-FileHash -LiteralPath $exe.FullName).Hash.ToLowerInvariant()
+          if ((Get-FileHash -LiteralPath (Join-Path $compileOnly 'shinki-emu-manager.exe')).Hash.ToLowerInvariant() -cne $binaryHash) { throw 'Binary copy mismatch' }
+          @('artifact=compile-only-not-runtime-package','package_acceptance=not-established',"source=$env:SHINKI_SOURCE_COMMIT","package_ci=$env:GITHUB_SHA","metadata=80295162fafc183b1527ec2552b26cab17f1ec2c","corekit=$env:SHINKI_COREKIT_COMMIT","roukaku=$env:SHINKI_ROUKAKU_COMMIT","metadata=80295162fafc183b1527ec2552b26cab17f1ec2c","sha256=$binaryHash","bytes=$($exe.Length)") | Set-Content -LiteralPath (Join-Path $compileOnly 'build-receipt.txt') -Encoding ascii
+          @(Get-ChildItem -LiteralPath $compileOnly -File -Recurse | Sort-Object FullName | ForEach-Object { "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.FullName.Substring($compileOnly.Length + 1).Replace('\','/'))" }) | Set-Content -LiteralPath (Join-Path $compileOnly 'SHA256SUMS') -Encoding ascii
+          "retained=true" >> $env:GITHUB_OUTPUT
+          $artifact = Join-Path $env:RUNNER_TEMP 'shinki-mesh2d-manager-package'
+          $package = Join-Path $artifact 'package'
+          if (Test-Path -LiteralPath $artifact) { throw 'Package staging already exists' }
+          New-Item -ItemType Directory -Path $artifact | Out-Null
+          cargo xtask package --manager --target $env:SHINKI_BUILD_TARGET --version '0.8.4-test.66031a8e' --out $package --bundled-cores none
+          if (!(Test-Path -LiteralPath (Join-Path $package 'shinki-emu-manager.exe') -PathType Leaf) -or !(Test-Path -LiteralPath (Join-Path $package 'licenses/rust-licenses.html') -PathType Leaf)) { throw 'Incomplete official package' }
+          if ((Get-FileHash -LiteralPath (Join-Path $package 'shinki-emu-manager.exe')).Hash.ToLowerInvariant() -cne $binaryHash) { throw 'Packaged executable differs from retained build' }
+          $metadataLicenses = Join-Path $package 'licenses/metadata'
+          New-Item -ItemType Directory -Force -Path $metadataLicenses | Out-Null
+          foreach ($file in $metadataNotices.Keys) {
+            $from = Join-Path $metadataRoot $file
+            $to = Join-Path $metadataLicenses ([IO.Path]::GetFileName($file))
+            if (!(Test-Path -LiteralPath $to)) { Copy-Item -LiteralPath $from -Destination $to }
+            if ((Get-FileHash -LiteralPath $to).Hash -cne (Get-FileHash -LiteralPath $from).Hash) { throw 'Metadata notice copy mismatch' }
+          }
+          # The Windows renderer can load DXC dynamically; the native closure
+          # may not include dynamically loaded members. Retain verified inputs
+          # from the exact pinned preflight without replacing package content.
+          $dxcRuntime = Join-Path $env:RUNNER_TEMP 'shinki-dxc-verified'
+          $dxcLicenseDir = Join-Path $package 'licenses/dxc'
+          New-Item -ItemType Directory -Force -Path $dxcLicenseDir | Out-Null
+          foreach ($file in @('dxcompiler.dll','dxil.dll','LICENSE-MS.txt','LICENSE-LLVM.txt','LICENCE-MIT.txt')) {
+            $from = Join-Path $dxcRuntime $file
+            $to = if ($file.EndsWith('.dll')) { Join-Path $package $file } else { Join-Path $dxcLicenseDir $file }
+            if (!(Test-Path -LiteralPath $to)) { Copy-Item -LiteralPath $from -Destination $to }
+            if ((Get-FileHash -LiteralPath $to).Hash -cne (Get-FileHash -LiteralPath $from).Hash) { throw "DXC package member mismatch: $file" }
+          }
+          if (@(git status --porcelain --untracked-files=all).Count -ne 0) { throw 'Reviewed inputs changed' }
+          @("source=$env:SHINKI_SOURCE_COMMIT","source_tree=$env:SHINKI_SOURCE_TREE","paired_ci=c33f733a976fce045aa2e370ec96435d0da8dfa7","package_ci=$env:GITHUB_SHA","metadata=80295162fafc183b1527ec2552b26cab17f1ec2c","corekit=$env:SHINKI_COREKIT_COMMIT","roukaku=$env:SHINKI_ROUKAKU_COMMIT","target=$env:SHINKI_BUILD_TARGET","version=0.8.4-test.66031a8e","package=official-xtask-unsigned-isolated-candidate","manager_build=success","manager_sha256=$((Get-FileHash -LiteralPath (Join-Path $package 'shinki-emu-manager.exe')).Hash.ToLowerInvariant())","prior_fixture_ci=53247726809","prior_fixture_test_artifact=18445453674","this_job_renderer_tests=not-repeated","this_job_gameplay=not-run","lock_sha256=$((Get-FileHash -LiteralPath 'Cargo.lock').Hash.ToLowerInvariant())") | Set-Content -LiteralPath (Join-Path $artifact 'package-receipt.txt') -Encoding ascii
+          $files = @(Get-ChildItem -LiteralPath $artifact -File -Recurse | Sort-Object FullName)
+          if ($files.Count -lt 5 -or @($files | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count) { throw 'Unexpected output roster' }
+          @($files | ForEach-Object { "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.FullName.Substring($artifact.Length + 1).Replace('\','/'))" }) | Set-Content -LiteralPath (Join-Path $artifact 'SHA256SUMS') -Encoding ascii
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shinki-mesh2d-manager-package-win-x64
+          path: ${{ runner.temp }}/shinki-mesh2d-manager-package
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Retain compile-only output on package failure
+        if: failure() && steps.build.outputs.retained == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: shinki-mesh2d-manager-compile-only-not-installable
+          path: ${{ runner.temp }}/shinki-mesh2d-manager-compile-only
+          if-no-files-found: error
+          retention-days: 7
